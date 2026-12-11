@@ -121,16 +121,24 @@ $PY -m unittest tests.test_front_doors
 ```
 
 **Public benchmark.** A synthetic vault about a fictional person ("Ada"): router ports, a dentist appointment that
-moved, and so on. It checks exact lookups, paraphrases, updated facts (the new value must outrank the old one),
-contradictions and multi-note answers. It builds a throwaway vault, needs no private data, and takes seconds:
+moved, and so on. It builds a throwaway vault, needs no private data, and takes seconds. Two sets:
 
 ```bash
-$PY bench/public_bench.py
-# TOTAL recall@5: 32/32   MRR 1.00
-# update consistency (new above old): 4/4
+$PY bench/public_bench.py            # easy set: exact lookups, paraphrases, updated facts, contradictions
+$PY bench/public_bench.py 1 --hard   # hard set, scored at recall@1 (the right note must be first)
 ```
 
-It is small and almost saturated, so treat it as a **regression test**, not a leaderboard.
+The easy set is saturated (32/32 at top 5), so it is a **regression test**, not a leaderboard. The hard set adds
+look-alike notes (two pets, two projects, two insurance policies), a fact buried in a long page, table rows,
+renames recorded only in a log, and paraphrases that share almost no words with the note. It separates the three modes:
+
+| Mode (`VV_MODE`) | Easy set, recall@1 | Hard set, recall@1 |
+|---|---|---|
+| keywords only (`fts`) | 26/32 | 17/23 |
+| meaning only (`vec`) | 30/32 | 20/23 |
+| hybrid (default) | 32/32 | 21/23 |
+
+Hybrid still misses two hard questions (a table cell and a rename), which is what makes the set useful for future changes.
 
 **Bring your own questions.** The honest benchmark is your own notes. Write a JSON file of
 `[kind, question, expected-substring]`, with `neurovault index` already run on your vault:

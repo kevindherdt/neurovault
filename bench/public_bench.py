@@ -10,10 +10,12 @@ import os, sys, time, tempfile, shutil, statistics
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "neurovault")); sys.path.insert(0, os.path.join(HERE, "public"))
-K = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+HARD = "--hard" in sys.argv
+args = [a for a in sys.argv[1:] if not a.startswith("--")]
+K = int(args[0]) if args else 5
 
 tmp = tempfile.mkdtemp(prefix="nvbench-")
-for k in [k for k in os.environ if k.startswith("VV_") and k not in ("VV_RERANKER", "VV_RERANK_N", "VV_MODEL", "VV_DIM") and not k.startswith("VV_WEIGHT")]:
+for k in [k for k in os.environ if k.startswith("VV_") and k not in ("VV_RERANKER", "VV_RERANK_N", "VV_MODEL", "VV_DIM", "VV_MODE") and not k.startswith("VV_WEIGHT")]:
     del os.environ[k]
 os.environ["VV_HOME"] = os.path.join(tmp, "vault")
 os.environ["VV_DB"] = os.path.join(tmp, "index.db")
@@ -23,10 +25,16 @@ import vaultvec as v  # noqa: E402
 
 try:
     build_vault.build(os.environ["VV_HOME"])
+    QS = list(build_vault.QUESTIONS)
+    if HARD:
+        import hard_set
+        for rel, txt in hard_set.NOTES.items():
+            p = os.path.join(os.environ["VV_HOME"], rel); os.makedirs(os.path.dirname(p), exist_ok=True); open(p, "w").write(txt)
+        QS = hard_set.QUESTIONS
     t0 = time.time(); v.index(); idx_s = time.time() - t0
 
     by_kind, lat, toks, mrrs, upd = {}, [], [], [], []
-    for kind, q, exp, stale in build_vault.QUESTIONS:
+    for kind, q, exp, stale in QS:
         t = time.time(); hits = v.search(q, K, coll="main"); lat.append((time.time() - t) * 1000)
         texts = [h[3].lower() for h in hits]
         rank = next((i for i, x in enumerate(texts) if exp.lower() in x), None)
