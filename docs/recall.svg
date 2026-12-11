@@ -1,0 +1,15 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='760' height='215' viewBox='0 0 760 215' font-family='-apple-system,Segoe UI,Helvetica,Arial,sans-serif' font-size='14'>
+<text x='4' y='24' font-size='16' font-weight='600' fill='#4b5563'>Recall@5 on 172 real questions (higher is better)</text>
+<text x='190' y='70' text-anchor='end' fill='#4b5563'>Keywords only (BM25)</text>
+<rect x='200' y='50' width='360.7' height='28' rx='4' fill='#8b95a5'/>
+<text x='568.7' y='70' fill='#4b5563' font-weight='600'>132/172  (77%)</text>
+<text x='190' y='110' text-anchor='end' fill='#4b5563'>Meaning only (vectors)</text>
+<rect x='200' y='90' width='344.3' height='28' rx='4' fill='#8b95a5'/>
+<text x='552.3' y='110' fill='#4b5563' font-weight='600'>126/172  (73%)</text>
+<text x='190' y='150' text-anchor='end' fill='#4b5563'>Hybrid (default)</text>
+<rect x='200' y='130' width='388.0' height='28' rx='4' fill='#3b82f6'/>
+<text x='596.0' y='150' fill='#4b5563' font-weight='600'>142/172  (83%)</text>
+<text x='190' y='190' text-anchor='end' fill='#4b5563'>Hybrid + reranker</text>
+<rect x='200' y='170' width='409.9' height='28' rx='4' fill='#10b981'/>
+<text x='617.9' y='190' fill='#4b5563' font-weight='600'>150/172  (87%)</text>
+</svg>

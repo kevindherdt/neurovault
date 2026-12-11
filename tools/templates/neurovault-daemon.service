@@ -1,0 +1,12 @@
+[Unit]
+Description=Neurovault warm search daemon
+[Service]
+Nice=10
+MemoryMax=1G
+Environment=VV_HOME=@@VAULT@@
+Environment=VV_DB=@@PREFIX@@/index.db
+ExecStart=@@PY@@ @@SRC@@/neurovault/vaultvec.py serve
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=default.target

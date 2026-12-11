@@ -1,0 +1,47 @@
+name: neurovault
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+kind: standalone
+requires_hermes: ">=0.23.0"
+license: MIT
+author: Kevin De Herdt
+tags: [memory, markdown, search, sqlite, offline]
+description: >-
+  Local, $0 memory search over a folder of plain Markdown notes (word + meaning, ~0.1 s, no LLM at
+  query time). Optional short fact notes from a note-writer backend (Hindsight, Honcho, local model)
+  can be mirrored into the same index hourly. Falls back to word-only search if the daemon is down.
+  Optional cross-encoder reranking (jina-reranker-v1-turbo-en) boosts accuracy to 150/172.
+provides_tools:
+  - neurovault_search
+config_schema:
+  socket:
+    type: str
+    default: ""
+    label: Daemon socket
+    description: Unix socket of the running neurovault daemon (e.g. ~/.neurovault/index.db.sock). Empty = use db fallback only.
+  db:
+    type: str
+    default: ""
+    label: Index database
+    description: Path to the SQLite index. Used for the word-only fallback when the daemon is unreachable.
+  collection:
+    type: str
+    default: main
+    label: Default collection
+    description: Collection name sent to the daemon (profiles with their own vault use their own).
+  top_k:
+    type: int
+    default: 5
+    label: Results
+    description: Default number of excerpts returned.
+  reranker:
+    type: str
+    default: ""
+    label: Reranker model
+    description: Cross-encoder model for reranking (e.g. jinaai/jina-reranker-v1-turbo-en). Empty = disabled.
+  rerank_n:
+    type: int
+    default: 10
+    label: Rerank pool
+    description: Number of top hits to rerank (8-15 recommended).
