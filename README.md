@@ -68,9 +68,15 @@ flowchart LR
     R --> O
 ```
 
-1. **Chunking.** Notes are split on headings, and each chunk keeps its breadcrumb
-   (`Note › Section › Subsection`) so a fact deep in a long page still knows where it lives.
-   Markdown tables also get one extra chunk per row, so *"Home Assistant port"* finds its own table row.
+1. **Chunking.** Notes are split into roughly 1,000-character chunks (200 characters of overlap) on line
+   boundaries, so a chunk is a readable paragraph or two with its list items intact and a fact near a
+   boundary is still findable.
+   Markdown tables also get one extra chunk per row (`VV_ROWS=1`, the default), so *"Home Assistant port"*
+   finds its own table row.
+   An optional heading-aware mode (`VV_CRUMB=1`) splits on headings and prefixes every chunk with its
+   breadcrumb (`Note › Section › Subsection`); it is off by default because the prefix diluted the
+   embedding, and it measured no better on the public bench (32/32 easy, unchanged; 29/31 hard, two table
+   questions worse). It also invalidates the whole index, so switching it on means a full re-chunk.
 2. **Two searches at once.** Keywords (SQLite FTS5, BM25) catch exact names, ports and IDs.
    Meaning (a small [bge-small](https://huggingface.co/BAAI/bge-small-en-v1.5) embedding model via
    [fastembed](https://github.com/qdrant/fastembed), stored with [sqlite-vec](https://github.com/asg017/sqlite-vec))
@@ -79,7 +85,8 @@ flowchart LR
    searches like wins.
 4. **Housekeeping.** Machine-written folders (`Sessions/`, `Memories/hindsight/`) rank below notes you
    wrote. If a note has a `## Changed` section (`` `old` → `new` ``), chunks that only quote the replaced value are demoted.
-5. **Optional reranker.** A small cross-encoder re-reads the top 10 hits and reorders them. Slower, more accurate, off by default.
+5. **Optional reranker.** A small cross-encoder re-reads the top 10 hits and reorders them. Slower, more accurate,
+   off by default in the repo; the author's own daemon runs it as an opt-in systemd drop-in.
 
 ## Does it actually work?
 
@@ -103,7 +110,33 @@ The questions are private, so you cannot rerun *this* chart. You can run the sam
   a note says *"single source of truth"* and you ask *"what is kept in one place?"*. About 1 in 7 of the author's
   questions still fails, and most of those are this kind. LLM query rewriting and the cheap ranking switches
   (`VV_STOP`, `VV_FIELD`, `VV_BOOST`, `VV_RRF_K`) did not beat the current setup. A bigger embedding model is the likely next lever.
+- **Cheap ranking switches.** Every one of these is measured; none gained, so all of them stay
+  available and off by default. One snapshot of the author's live index (2026-12-11, ~62k chunks,
+  facts at weight 0.4), recall@5 out of 172 private questions, without and with the jina-turbo
+  cross-encoder at N=10:
+
+  | arm | private | p50 | private + rerank | p50 | public easy / hard |
+  |---|---|---|---|---|---|
+  | baseline, no switch | **142** | 128 ms | **150** | 959 ms | 32/32 · 31/31 |
+  | `VV_QPREFIX` on every question | 141 | 130 ms | 149 | 958 ms | 32/32 · 31/31 |
+  | `VV_QPREFIX` only on questions ≤6 words | 141 | 128 ms | 150 | 988 ms | 32/32 · 31/31 |
+  | `VV_FACT_WEIGHTS` observation=0.25 | 140 | 127 ms | 147 | 978 ms | 32/32 · 31/31 |
+  | `VV_FACT_WEIGHTS` observation=0.5 | 141 | 129 ms | 147 | 979 ms | 32/32 · 31/31 |
+  | `VV_FACT_WEIGHTS` obs=0.25, experience=0.5, world=0.5 | 139 | 130 ms | 148 | 988 ms | 32/32 · 31/31 |
+  | `VV_PATHCAP` 2 chunks per note | 141 | 127 ms | 150 | 975 ms | 32/32 · 31/31 |
+  | `VV_PATHCAP` 3 chunks per note | 142 | 136 ms | 150 | 1024 ms | 32/32 · 31/31 |
+
+  Nothing reaches +2, and the reranker column agrees: the best arm ties the baseline in one mode and
+  loses a hit in the other. Two things worth knowing. The mirror's `observation` chunks carry real
+  answers — down-weighting them costs 2-3 hits, and removing them outright cost 3 — so the type
+  weights that looked attractive on chunk counts were the wrong lever. And the public easy/hard sets
+  are saturated: they catch regressions but cannot rank these arms. This snapshot is the author's own
+  notes, so the private column is not reproducible by outsiders; the public numbers are.
 - **English only** by default (`bge-small-en`). Set `VV_MODEL` / `VV_DIM` for another model and re-index.
+- **English only** by default (`bge-small-en`). For Dutch, French or any of ~50 other languages,
+  install with `NV_PRESET=multilingual` (or set `VV_MODEL` / `VV_DIM`) and re-index. On the public
+  Dutch/French set below, the multilingual model answers 30/30 instead of 28/30, mostly by finding
+  a Dutch note from an English question.
 - **Linux is the only platform tested.**
 
 ## Run the tests and benchmarks yourself
@@ -114,31 +147,64 @@ You do not have to trust the chart. Use the installed interpreter, which has the
 PY=~/.neurovault/venv/bin/python
 ```
 
-**Unit tests** (plugin fallback, MCP protocol, fact-sync safety guard):
+**Unit tests** (plugin fallback, MCP protocol, fact-sync guard, plus engine: chunking, daemon
+protocol, supersede demotion, mass-delete guard, title boost):
 
 ```bash
-$PY -m unittest tests.test_front_doors
+$PY -m unittest discover tests
 ```
 
 **Public benchmark.** A synthetic vault about a fictional person ("Ada"): router ports, a dentist appointment that
-moved, and so on. It builds a throwaway vault, needs no private data, and takes seconds. Two sets:
+moved, and so on. It builds a throwaway vault, needs no private data, and takes seconds (the third set builds
+4,000 same-domain distractor notes, so it takes a couple of minutes). Three sets:
 
 ```bash
-$PY bench/public_bench.py            # easy set: exact lookups, paraphrases, updated facts, contradictions
-$PY bench/public_bench.py 1 --hard   # hard set, scored at recall@1 (the right note must be first)
+$PY bench/public_bench.py                  # easy: exact lookups, paraphrases, updated facts, contradictions
+$PY bench/public_bench.py 1 --hard         # hard, scored at recall@1 (the right note must be first)
+$PY bench/public_bench.py --para           # easy + hard + 72 pure paraphrases over 4,000 distractors
+$PY bench/public_bench.py --para --assert  # CI gate: non-zero exit when a threshold is missed
+$PY bench/public_bench.py --nl             # Dutch/French set, incl. cross-language questions
 ```
 
 The easy set is saturated (32/32 at top 5), so it is a **regression test**, not a leaderboard. The hard set adds
 look-alike notes (two pets, two projects, two insurance policies), a fact buried in a long page, table rows,
-renames recorded only in a log, and paraphrases that share almost no words with the note. It separates the three modes:
+renames recorded only in a log, and paraphrases that share almost no words with the note. 23 of its questions are
+the original set; the other 8 repeat the same two shapes on other notes, so a ranking change cannot be tuned to
+one item. It separates the three modes:
 
-| Mode (`VV_MODE`) | Easy set, recall@1 | Hard set, recall@1 |
+| Mode (`VV_MODE`) | Easy set, recall@1 | Hard set, recall@1 (31 questions) |
 |---|---|---|
-| keywords only (`fts`) | 26/32 | 17/23 |
-| meaning only (`vec`) | 30/32 | 20/23 |
-| hybrid (default) | 32/32 | 21/23 |
+| keywords only (`fts`) | 26/32 | 22/31 |
+| meaning only (`vec`) | 30/32 | 27/31 |
+| hybrid (default) | 32/32 | 31/31 |
 
-Hybrid still misses two hard questions (a table cell and a rename), which is what makes the set useful for future changes.
+Two ranking rules make the difference: a note whose **title/path contains the question's words** is scored above
+body-only matches (`VV_FIELD`, on by default), and when the keyword and vector lists disagree by the same
+amount, the **vector order breaks the tie** — which is what a table row needs, since all rows of a table share
+their column words and only the meaning says which row is meant.
+
+The third set is the honest one for vocabulary gaps: 72 questions whose wording deliberately avoids the note's
+own nouns and verbs ("what make is the appliance holding all my files" → the Synology DS923 note), asked
+against 4,000 machine-generated notes that use the *same* domain vocabulary. Current score: **49/72 recall@5**
+(easy 27/32, hard 29/31 on that corpus; these drop only from the distractors). `--assert` pins
+25/27/47 + update 4/4, so a regression fails CI; `.github/workflows/bench.yml` runs all three sets on a clean
+`uv` runner.
+
+The Dutch/French set is the same idea in two languages: 20 fictional Dutch/French notes and 30 questions,
+including cross-language ones (a Dutch note asked in English). It is small on purpose; treat it as a smoke
+test for the multilingual preset, not a leaderboard.
+
+| Embedding model | Dim | NL/FR recall@5 | of which cross-language |
+|---|---|---|---|
+| `BAAI/bge-small-en-v1.5` (default) | 384 | 28/30 | 6/8 |
+| `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (`NV_PRESET=multilingual`) | 384 | 30/30 | 8/8 |
+
+Both are 384-dim, so the multilingual model fits the existing index layout. Neurovault records the model
+and dimension in the index: `neurovault index` detects a model change and rebuilds automatically, and
+search refuses a mismatched index instead of returning nonsense. (A *dimension* change needs a fresh
+index file, since a vector table cannot change width in place — the error says so.) A warm daemon notices
+the rebuild and answers with an error instead of searching with the old model; re-run `install.sh` or
+restart the daemon after switching.
 
 **Bring your own questions.** The honest benchmark is your own notes. Write a JSON file of
 `[kind, question, expected-substring]`, with `neurovault index` already run on your vault:
@@ -160,23 +226,75 @@ VV_RERANKER=jinaai/jina-reranker-v1-turbo-en $PY bench/eval_questions.py questio
 
 ## Using it from an agent
 
-**Hermes:** `install.sh` copies `plugin/neurovault/` into `~/.hermes/plugins`. It adds a `neurovault_search`
-tool. If the background daemon is down it falls back to keyword-only search over the same file.
+Both doors expose the same three tools; both follow the same error rules.
 
-**Any MCP client** (Claude Desktop, opencode, codex, ...). A stdlib-only server, no extra install; use absolute paths:
+| Tool | What it does |
+|---|---|
+| `neurovault_search(query, limit=5, chars=500, depth="fast", collection)` | Word + meaning search. `depth="fast"` (default) skips the reranker, `depth="deep"` uses it when `VV_RERANKER` is set. `chars` (80–4000) sets excerpt length. |
+| `neurovault_read(path, max_chars)` | Full text of one note. Only paths that resolve under the configured vault roots are readable: `..`, absolute paths outside and symlink escapes are refused. |
+| `neurovault_health(collection)` | Collections, note/chunk counts, model + dimension, ranking weights, index age, daemon up/down, reranker on/off. |
 
-```json
-{"mcpServers": {"neurovault": {
-  "command": "python3",
-  "args": ["/absolute/path/to/neurovault/mcp/neurovault_mcp.py"],
-  "env": {"NEUROVAULT_DB": "/home/you/.neurovault/index.db",
-          "NEUROVAULT_SOCK": "/home/you/.neurovault/index.db.sock"}}}}
+If the daemon is **unreachable**, search answers from the index with word-only matching and prefixes the
+answer `degraded: word-only (daemon unreachable: ...)`, so the reader knows the result is weaker. If the
+daemon answers `ERR`, times out or drops the connection, that is reported as an **error** — the fallback
+never hides a broken daemon.
+
+**Hermes:** `install.sh` copies `plugin/neurovault/` into `~/.hermes/plugins` only if no other
+`vault_search` tool is installed (`NV_PLUGIN=1` forces it, `NV_NO_PLUGIN=1` skips it), so you never end up
+with two overlapping search tools.
+
+**Any MCP client** (Claude, opencode, codex, pi, ...). Stdlib-only server, nothing to install; paths must be
+absolute. `neurovault mcp-config <harness>` prints a ready snippet with this machine's paths:
+
+```bash
+neurovault mcp-config opencode      # hermes | opencode | claude | pi | codex
 ```
+
+| Harness | Where it goes | Shape |
+|---|---|---|
+| Hermes | `~/.hermes/config.yaml` | `mcp_servers.neurovault: {command, args, env}` |
+| opencode v2 | `~/.config/opencode/opencode.json` | `mcp.servers.neurovault: {type: "local", command: [..], environment: {..}, protocol: "legacy"}` — `command` is an **array** and env is `environment`, not `mcpServers`/`env` |
+| codex | `~/.codex/config.toml` | `[mcp_servers.neurovault]` with `command`, `args = [..]`, `env = { .. }` (or `codex mcp add neurovault -- python3 .../neurovault_mcp.py`) |
+| claude | `~/.claude.json` (user) or project `.mcp.json` | `mcpServers.neurovault: {command, args, env}` |
+| pi | `~/.pi/agent/mcp.json` | `mcpServers.neurovault: {command, args, env}` |
+
+The three variables that matter: `NEUROVAULT_SOCK` (daemon socket; without it every search is the word-only
+fallback), `NEUROVAULT_DB` (index file used for the fallback and for `neurovault_health`) and
+`NEUROVAULT_ROOTS` (comma-separated vault folders `neurovault_read` may open). `NEUROVAULT_COLLECTIONS`
+(`name=db,...`) turns on multi-collection search; an unknown collection name is an error, not a silent
+redirect to `main`.
 
 **The daemon.** `neurovault serve` keeps the model loaded and answers on a Unix socket, so each query skips
 loading the model. `install.sh` also writes a systemd *user* unit for it. That step is untested outside the author's
 machine; if it does not work, run `neurovault serve` yourself. Without the daemon the MCP server and plugin still
-answer, keyword-only.
+answer, keyword-only, labelled as degraded.
+
+One daemon per socket: `serve` takes a lock on `<socket>.lock` and refuses to start when another daemon already
+answers, so a stray `serve` can never steal the live socket (a stale socket from a crash is replaced). It handles
+requests on a small worker pool (`VV_WORKERS`, 4), each worker with its own read-only database connection, so a
+slow reranked query does not queue the others; if a request did wait in the queue, its answer ends with
+`(queued N ms before this search)`. The socket is `0600` unless you set `VV_SOCK_MODE=660` for a shared group.
+
+Each answer with hits starts with a confidence line so a caller can decide whether to spend more on it:
+
+```
+# confidence 0.62  gap 0.18
+### Notes/home/network.md #4  (0.0411)
+...
+```
+
+`confidence` is the best fused score among the returned hits divided by the best a perfect agreement
+of the keyword and vector lists could reach (0–1, so it is comparable across k and pool sizes); `gap`
+is the relative distance between the two best fused scores. The reranker may reorder the hits, but it
+does not change either value. Treat them as an escalation trigger, not a verdict. On the author's
+172 questions the top hit is wrong for 39% of them overall; a cutoff at `confidence < 0.5` flags 33% of
+all queries and catches 46% of those failures, with 54% of the flagged set wrong. `confidence < 0.4`
+flags 11% and is wrong 74% of the time — that is the band worth a slower second pass (reranker,
+rewrite, or asking). With the reranker on, the same cutoffs hold (33% flagged, 51% wrong; 11% flagged,
+68% wrong), so the signal is not a no-reranker artifact. A small `gap` (under 0.1) is a near-tie and
+only nudges the odds (51% wrong vs 39% overall), so it is a weaker trigger than `confidence`.
+`VV_CONF=0` hides the line; `python bench/conf_probe.py <index.db>` prints the same table for your
+notes (set `VV_RERANKER` to calibrate that mode too).
 
 ## Configuration
 
@@ -189,13 +307,28 @@ Everything is an environment variable. Defaults are sensible; the `neurovault` c
 | `VV_RERANKER` | off | Cross-encoder model, e.g. `jinaai/jina-reranker-v1-turbo-en` |
 | `VV_RERANK_N` | `10` | How many top hits the reranker re-reads |
 | `VV_MODE` | `hybrid` | `fts` or `vec` switches one half off (for experiments) |
-| `VV_MODEL`, `VV_DIM` | `BAAI/bge-small-en-v1.5`, `384` | Embedding model (changing it needs a full re-index) |
+| `VV_MODEL`, `VV_DIM` | `BAAI/bge-small-en-v1.5`, `384` | Embedding model. `neurovault index` rebuilds automatically when the model changes; a mismatched index is refused for search, and the daemon must be restarted to use the new model |
 | `VV_CHUNK`, `VV_OVERLAP` | `1000`, `200` | Chunk size in characters |
 | `VV_RRF_K` | `8` | Rank-fusion constant; lower favours the top of each list |
 | `VV_WEIGHT_HS`, `VV_WEIGHT_SESS`, `VV_WEIGHT_FACTS` | `0.6`, `0.85`, `1.0` | Ranking weight for machine-written folders |
 | `VV_STOP` | off | Drop filler words from the keyword half |
+| `VV_FIELD` | on | Score notes whose title/path contains the question's words higher (`VV_FIELD=0` turns it off) |
+| `VV_SKIP` | off | Extra private folders to never index, comma-separated (`VV_SKIP="Private/,Work/hr/"`) |
+| `VV_WORKERS`, `VV_QUEUE_NOTICE_MS` | `4`, `25` | Daemon worker threads; report a request that waited this long in the queue |
+| `VV_SOCK_MODE` | `600` | Socket permissions; `660` for a shared group |
+| `VV_CONF` | on | `0` hides the `# confidence … gap …` first line of every answer |
+| `VV_QPREFIX`, `VV_QPREFIX_MAXWORDS` | off, `0` | Instruction prefix for the query embedding only; with a word limit it applies to short questions only (measured: no gain) |
+| `VV_FACT_WEIGHTS` | off | Per-fact-type multipliers, `observation=0.25,experience=0.5` (measured: loses hits, observations carry answers) |
+| `VV_PATHCAP` | `0` (off) | Keep at most N chunks of one note in the top-k; mirror facts are exempt (measured: −1 without reranker, flat with it) |
+| `VV_CRUMB`, `VV_ROWS` | `0`, `1` | Heading-aware chunks with breadcrumbs instead of fixed-size ones (needs a full re-chunk; measured: worse on hard table questions) and one extra chunk per table row (`column: value` pairs) |
 
-`install.sh` honours `NV_PREFIX`, `NV_VAULT`, `NV_BIN`, `NV_HERMES_HOME`, `NV_NO_SYSTEMD=1` and `NV_NO_PLUGIN=1`.
+`install.sh` honours `NV_PREFIX`, `NV_VAULT`, `NV_BIN`, `NV_HERMES_HOME`, `NV_NO_SYSTEMD=1`, `NV_NO_PLUGIN=1`, `NV_PLUGIN=1`
+and `NV_PRESET=default|multilingual`. The preset chooses the embedding model written into the `neurovault`
+wrapper *and* the daemon unit (`VV_MODEL`/`VV_DIM`), so a warm daemon uses the same model as the index.
+For non-English notes set it before the first index. To switch later, re-run `install.sh` with the new
+preset: it rewrites the wrapper and the unit, rebuilds the index, and restarts the daemon. If you change
+`VV_MODEL`/`VV_DIM` by hand instead, update both the wrapper and the daemon unit, run `neurovault index`,
+and restart the daemon — it refuses (instead of mis-searching) when the index no longer matches.
 
 Never indexed: `Credentials/`, `.obsidian/`, `.git/`, `.trash/`, `_tools/`.
 Safety guard: if more than 20 files and over 20% of the indexed files vanish at once (wrong path,
@@ -206,24 +339,33 @@ unmounted drive), `neurovault index` stops instead of wiping the index. `VV_FORC
 If a memory service writes short facts about you, `tools/sync_facts.py` mirrors them into the same index so
 one search covers both your notes and those facts (run it from a timer, e.g. hourly). It speaks to
 [Hindsight](https://github.com/vectorize-io/hindsight) (`HS_API_URL`, `HS_BANK`). It refuses to run if the
-API reply looks truncated, so a flaky response cannot erase your mirrored facts.
+API reply looks truncated, so a flaky response cannot erase your mirrored facts. It writes vectors into the
+same index, so its `VV_MODEL`/`VV_DIM` must match the index — update its unit too after a preset switch, or
+it refuses (safe failure, visible in the journal). Switching model rebuilds the mirror on the next sync.
+
+Each mirrored fact carries its type and date in its citation path — `HINDSIGHT/facts/observation/2026-12-09`,
+`…/experience/…`, `…/world/…` — and its text starts with `[type]`, so a hit tells you what kind of memory
+it is and when it was written. Facts already in an older index are re-pathed in place by the next
+sync (no re-embedding: 42.8k facts in 6.7 s on the author's mirror, then back to seconds).
 
 ## Repository map
 
 | Path | What |
 |---|---|
-| `neurovault/vaultvec.py` | The whole engine: indexing, search, daemon (one file, under 400 lines) |
+| `neurovault/vaultvec.py` | The whole engine: indexing, search, daemon (one file) |
+| `neurovault/__main__.py` | `python -m neurovault index\|search\|serve` |
 | `install.sh`, `tools/templates/` | Installer, CLI wrapper, systemd unit |
 | `plugin/neurovault/` | Hermes plugin |
 | `mcp/neurovault_mcp.py` | MCP server |
 | `tools/sync_facts.py` | Optional fact mirror |
-| `bench/` | Public benchmark, bring-your-own-questions scorer, chart generator |
-| `tests/` | Unit tests |
+| `bench/`, `bench/public/` | Public benchmark, distractor generator, paraphrase set, Dutch/French set, chart generator |
+| `tests/` | Unit tests: front doors + engine (chunking, supersede, mass-delete guard, title boost, daemon) |
+| `.github/workflows/bench.yml` | CI: unit tests + easy/hard/para with thresholds |
 
 ## Contributing
 
-Issues and pull requests are welcome, especially macOS and Windows testing, a multilingual preset,
-and harder public benchmark questions. If you change ranking, show the before/after on `bench/public_bench.py`
+Issues and pull requests are welcome, especially macOS and Windows testing, more languages in the
+Dutch/French set, and harder public benchmark questions. If you change ranking, show the before/after on `bench/public_bench.py`
 and, ideally, on a set of your own questions.
 
 ## License

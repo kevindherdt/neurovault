@@ -1,0 +1,36 @@
+name: bench
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install engine deps
+        run: |
+          uv venv --python 3.12
+          uv pip install fastembed sqlite-vec
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          # fastembed's default cache is $TMPDIR/fastembed_cache (fastembed/common/utils.py),
+          # which is /tmp/fastembed_cache on a stock runner -- NOT ~/.cache/fastembed
+          path: /tmp/fastembed_cache
+          key: fastembed-${{ runner.os }}-bge-small
+      - name: Unit tests
+        run: uv run python -m unittest discover tests
+      - name: Bench (easy, 32 q)
+        run: uv run python bench/public_bench.py 5 --assert
+      - name: Bench (hard, 31 q)
+        run: uv run python bench/public_bench.py 1 --hard --assert
+      - name: Bench (distractors + paraphrase, 135 q)
+        run: uv run python bench/public_bench.py --para --assert
+      - name: Bench (Dutch/French, 30 q)
+        run: uv run python bench/public_bench.py --nl --assert

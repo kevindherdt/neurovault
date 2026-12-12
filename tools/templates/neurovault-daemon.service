@@ -5,6 +5,8 @@ Nice=10
 MemoryMax=1G
 Environment=VV_HOME=@@VAULT@@
 Environment=VV_DB=@@PREFIX@@/index.db
+Environment=VV_MODEL=@@MODEL@@
+Environment=VV_DIM=@@DIM@@
 ExecStart=@@PY@@ @@SRC@@/neurovault/vaultvec.py serve
 Restart=on-failure
 RestartSec=5

@@ -3,7 +3,7 @@
 Usage: vaultvec.py index | search "query" [-k 8] | stats
 Run with a python that has fastembed + sqlite-vec: python vaultvec.py ...
 """
-import sys, os, re, time, sqlite3, struct, argparse, pathlib, hashlib, datetime
+import sys, os, re, time, json, math, sqlite3, struct, argparse, pathlib, hashlib, datetime, threading, signal
 
 HOME = pathlib.Path(os.environ.get("VV_HOME", "~/Neurovault")).expanduser()  # default vault, created on first index
 # VV_VAULTS="=/path/notes,agent/=/path/agent": path-prefix=root pairs (several vaults, one index). VV_VAULT = one vault.
@@ -13,7 +13,8 @@ if _MULTI: VAULTS = {k: pathlib.Path(v).expanduser() for k, v in (x.split("=", 1
 elif _ONE: VAULTS = {"": pathlib.Path(_ONE).expanduser()}
 else: VAULTS = {"": HOME}
 DB = os.environ.get("VV_DB", str(HOME / ".neurovault" / "index.db"))  # local disk, never a synced/network folder
-MODEL = os.environ.get("VV_MODEL", "BAAI/bge-small-en-v1.5")  # A/B: VV_MODEL=hindsight-ai/hs-embed-1 + VV_DB=<scratch db>
+DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"  # shipped default; also what pre-meta-tracking indexes were built with
+MODEL = os.environ.get("VV_MODEL", DEFAULT_MODEL)  # A/B: VV_MODEL=hindsight-ai/hs-embed-1 + VV_DB=<scratch db>
 
 
 def embedder(**kw):
@@ -35,8 +36,48 @@ RERANK_MODEL = os.environ.get("VV_RERANKER", "")  # e.g. jinaai/jina-reranker-v1
 RERANK_N = int(os.environ.get("VV_RERANK_N", "10"))
 _RERANKER = None
 FLOOR = float(os.environ.get("VV_FLOOR", "0.5"))
-SKIP = ("Credentials/", ".obsidian/", ".neurovault/", ".git/", ".trash/", "/_tools/")
-HS, SESS = ("agent/Memories/hindsight/", "agent/Sessions/") if "agent/" in VAULTS else ("Memories/hindsight/", "Sessions/")
+WORKERS = max(1, int(os.environ.get("VV_WORKERS", "4")))  # daemon search threads (per-thread DB connections)
+QUEUE_NOTICE_MS = float(os.environ.get("VV_QUEUE_NOTICE_MS", "25"))  # report a request that sat in the queue this long
+FACT_PATH = "HINDSIGHT/facts"  # Hindsight mirror chunks; one fact per chunk, text starts "[<type>] ..."
+# Query-side instruction for the embedder (bge-small recommends one). QPREFIX_WORDS > 0 applies it only to
+# short questions; the keyword half and the reranker always see the raw question.
+QPREFIX = os.environ.get("VV_QPREFIX", "")
+QPREFIX_WORDS = int(os.environ.get("VV_QPREFIX_MAXWORDS", "0"))  # 0 = every query
+# Per-fact-type multipliers on top of VV_WEIGHT_FACTS, e.g. "observation=0.25,experience=0.5".
+FACT_TYPE_W = {}
+for _p in os.environ.get("VV_FACT_WEIGHTS", "").split(","):
+    if "=" in _p:
+        _k, _v = _p.split("=", 1)
+        try:
+            _w = float(_v)
+        except ValueError:
+            continue
+        if math.isfinite(_w):  # a NaN/inf multiplier would silently erase or explode the fact score
+            FACT_TYPE_W[_k.strip().lower()] = _w
+PATHCAP = max(0, int(os.environ.get("VV_PATHCAP", "0")))  # max chunks of one note in the top-k (0 = no cap)
+CONF = os.environ.get("VV_CONF", "1") != "0"  # confidence line in daemon search replies
+
+
+def qprefix(q):
+    """The embedder's query text: VV_QPREFIX is prepended, or only to short questions when
+    VV_QPREFIX_MAXWORDS is set (bge-small's own recommendation is for question-style input)."""
+    if not QPREFIX: return q
+    return QPREFIX + q if QPREFIX_WORDS <= 0 or len(q.split()) <= QPREFIX_WORDS else q
+
+
+def fact_type(path, text):
+    """Fact kind of a Hindsight mirror chunk: from the path segment when the new citation paths are
+    in place (HINDSIGHT/facts/<type>/<date>), else from the "[type]" text header."""
+    if path.startswith(FACT_PATH + "/"):
+        seg = path[len(FACT_PATH) + 1:].split("/")[0].lower()
+        if seg: return seg
+    m = re.match(r"\[([a-z_]+)\]", text)
+    return m.group(1).lower() if m else ""
+DEFAULT_SKIP = ("Credentials/", ".obsidian/", ".neurovault/", ".git/", ".trash/", "/_tools/")
+SKIP = tuple(x for x in os.environ.get("VV_SKIP", "").split(",") if x) + DEFAULT_SKIP  # VV_SKIP adds your own private folders
+_AGENT_LAYOUT = "agent/" in VAULTS
+HS = os.environ.get("VV_HS_PREFIX") or ("agent/Memories/hindsight/" if _AGENT_LAYOUT else "Memories/hindsight/")
+SESS = os.environ.get("VV_SESS_PREFIX") or ("agent/Sessions/" if _AGENT_LAYOUT else "Sessions/")
 
 
 def abspath(rel):
@@ -44,28 +85,140 @@ def abspath(rel):
         if rel.startswith(pre): return root / rel[len(pre):]
 
 
-_CONS = {}
+_TLS = threading.local()  # one sqlite connection per collection per thread: sqlite3 objects are not shareable
+_CHECKED = {}  # id(connection) -> (data_version, db) at which that index's model/dim was verified
+_UNAVAILABLE = {}  # collection -> why the daemon cannot search it (identity mismatch found at warmup)
+
+
+def thread_cons():
+    cons = getattr(_TLS, "cons", None)
+    if cons is None: cons = _TLS.cons = {}
+    return cons
+
+
+def _uri(path):
+    """absolute file: URI so mode=ro works from any cwd"""
+    return pathlib.Path(path).expanduser().absolute().as_posix()
 
 
 def coll_db(name):
-    """collection name -> db path (VV_COLLECTIONS='main=...,other=...'; fallback: main DB)"""
+    """collection name -> db path (VV_COLLECTIONS='main=...,other=...'; fallback: main DB).
+    An unknown name is an error: silently answering from `main` is how an agent ends up
+    reading the wrong vault."""
     m = dict(x.split("=", 1) for x in os.environ.get("VV_COLLECTIONS", "").split(",") if "=" in x)
-    return m.get(name, DB)
+    if m:
+        if name not in m:
+            raise ValueError(f"unknown collection {name!r}; configured: {', '.join(sorted(m))}")
+        return m[name]
+    if name not in ("main", ""):
+        raise ValueError(f"unknown collection {name!r}; no VV_COLLECTIONS configured (only 'main')")
+    return DB
 
 
-def con(path=None):
+def collection_names():
+    return [x.split("=", 1)[0] for x in os.environ.get("VV_COLLECTIONS", "").split(",") if "=" in x] or ["main"]
+
+
+def default_coll():
+    """VV_COLL wins, else the first configured collection (there is no 'main' unless configured)."""
+    return os.environ.get("VV_COLL") or collection_names()[0]
+
+
+def health(coll=None, daemon=True):
+    """Diagnostics for one collection: counts, model, weights, index age, rerank state.
+    daemon=True when this runs inside `serve` (a caller reached it over the socket)."""
+    coll = coll or default_coll()
+    db = coll_db(coll)
+    c = con(db, ro=True)  # diagnostics never write to the index
+    files = c.execute("SELECT count(*) FROM files").fetchone()[0]
+    chunks = c.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    newest_note = None
+    for (sig,) in c.execute("SELECT sig FROM files"):
+        try: t = int(str(sig).split(":", 1)[0]) / 1e9  # files.sig starts with st_mtime_ns
+        except (TypeError, ValueError): continue
+        newest_note = t if newest_note is None or t > newest_note else newest_note
+    wrote = [os.path.getmtime(p) for p in (db, db + "-wal") if os.path.exists(p)]
+    return {
+        "collection": coll,
+        "collections": collection_names(),
+        "files": files,
+        "chunks": chunks,
+        "last_index_age_s": round(max(0.0, time.time() - max(wrote)), 1) if wrote else None,
+        "last_note_change_age_s": round(max(0.0, time.time() - newest_note), 1) if newest_note else None,
+        "model": MODEL,
+        "dim": DIM,
+        "chunk_chars": CHUNK,
+        "weights": {"facts": WEIGHT_FACTS, "hindsight": WEIGHT_HS, "sessions": WEIGHT_SESS},
+        "rrf_k": RRF_K,
+        "rerank": {"on": bool(RERANK_MODEL), "model": RERANK_MODEL or None, "n": RERANK_N},
+        "daemon": bool(daemon),
+    }
+
+
+def con(path=None, ro=False):
+    """Open a collection DB. Search/health use ro=True: `mode=ro` URI, no DDL and no journal_mode
+    write, so a reader can never block, create or migrate the index it is reading. Only the
+    indexer (and tools/sync_facts.py) opens the write connection."""
     import sqlite_vec
-    pathlib.Path(path or DB).parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(path or DB, timeout=30)  # many agents may search at once: wait for a lock, don't fail
+    p = path or DB
+    if ro:
+        c = sqlite3.connect(f"file:{_uri(p)}?mode=ro", uri=True, timeout=30)  # many agents may search at once
+    else:
+        pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(p, timeout=30)  # many agents may search at once: wait for a lock, don't fail
     c.enable_load_extension(True); sqlite_vec.load(c); c.enable_load_extension(False)
+    if ro:
+        return c
     if c.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
         c.execute("PRAGMA journal_mode=WAL")  # readers never block the writer, writer never blocks readers
     c.execute("CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, sig TEXT)")
+    c.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, path TEXT, n INTEGER, text TEXT)")
     c.execute("CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path)")
     c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, content='chunks', content_rowid='id', tokenize='porter unicode61')")
     c.execute(f"CREATE VIRTUAL TABLE IF NOT EXISTS vec USING vec0(embedding float[{DIM}])")
     return c
+
+
+def _schema_dim(c):
+    """Declared vector dimension of an existing index, read from the vec table schema."""
+    row = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec'").fetchone()
+    m = re.search(r"float\[(\d+)\]", row[0] or "") if row else None
+    return int(m.group(1)) if m else None
+
+
+def index_identity(c):
+    """(model, dim, model_known) recorded for this index. dim falls back to the vec schema for
+    indexes built before the meta table existed, so a legacy DB is never misread."""
+    try: meta = dict(c.execute("SELECT key,value FROM meta").fetchall())
+    except sqlite3.OperationalError: meta = {}
+    dim = int(meta["dim"]) if meta.get("dim") else _schema_dim(c)
+    return meta.get("model"), dim, "model" in meta
+
+
+def check_identity(c):
+    """Refuse to read or write an index built with a different model/dimension: vectors from two
+    models (or two dimensions) are not comparable, and sqlite-vec would return nonsense.
+    The daemon caches the verdict per connection, but re-checks whenever another process commits
+    (data_version changes): a CLI rebuild underneath a warm daemon must fail loudly, not serve
+    query vectors from the old model."""
+    ver = c.execute("PRAGMA data_version").fetchone()[0]
+    db = c.execute("PRAGMA database_list").fetchone()[2] or DB
+    if _CHECKED.get(id(c)) == (ver, db): return  # same connection, same index file, no commit since
+    model, dim, known = index_identity(c)
+    if dim is not None and dim != DIM:
+        raise SystemExit(f"refusing: {db} was built with dim {dim}, but VV_DIM={DIM}. "
+                         f"Embeddings from different dimensions are not comparable — delete the index and rebuild, "
+                         f"or set VV_DIM={dim}.")
+    if known and model and model != MODEL:
+        raise SystemExit(f"refusing: {db} was built with model {model}, but VV_MODEL={MODEL}. "
+                         f"Run `neurovault index` to rebuild it for this model, or set VV_MODEL={model} to match the index.")
+    if not known and MODEL != DEFAULT_MODEL and c.execute("SELECT count(*) FROM chunks").fetchone()[0]:
+        # Pre-meta index holding vectors we cannot attribute: only the default model is safe to assume.
+        raise SystemExit(f"refusing: {db} predates model tracking, so its vectors may not come from VV_MODEL={MODEL}. "
+                         f"Run `neurovault index` (it rebuilds for this model) before searching.")
+    if len(_CHECKED) > 256: _CHECKED.clear()  # threads come and go; ids get reused after a GC
+    _CHECKED[id(c)] = (ver, db)
 
 
 def drop_observations(text):
@@ -122,11 +275,13 @@ def chunk_md(text, title):
         while i < len(sec):
             out.append(f"{crumb}\n{sec[i:i + room]}")
             if i + room >= len(sec): break
-            i += room - OVERLAP
+            i += max(1, room - OVERLAP)  # OVERLAP >= room must not spin forever
     return out
 
 
 ROWS = os.environ.get("VV_ROWS", "1") == "1"  # +1/64 (57->58), kept
+# chunking knobs live in files.sig: changing VV_CHUNK/VV_OVERLAP/VV_CRUMB must re-chunk unchanged files
+CHUNK_META = f"c{CHUNK}o{OVERLAP}{'k' if CRUMB else '-'}"
 
 
 def table_rows(text, title):
@@ -148,6 +303,38 @@ def vec_blob(v):
     return struct.pack(f"{DIM}f", *v)
 
 
+def _index_action(c):
+    """What index() must do with the DB it opened: (rebuild, reason). A model change on the same
+    dimension (e.g. the multilingual preset) is rebuilt from the notes; a dimension change cannot
+    reuse the vector table, so it is refused rather than risking a destructive rebuild into a typo."""
+    model, idim, known = index_identity(c)
+    n_rows = c.execute("SELECT count(*) FROM chunks").fetchone()[0]
+    if idim is not None and idim != DIM:
+        raise SystemExit(f"refusing to index into {DB}: it was built with dim {idim}, but VV_DIM={DIM}. "
+                         f"A vector table cannot change dimension — delete the index and re-index, or set VV_DIM={idim}.")
+    if n_rows and known and model and model != MODEL:
+        return True, f"model {model} -> {MODEL}"
+    if n_rows and not known and MODEL != DEFAULT_MODEL:
+        # Pre-upgrade index (built before model tracking): almost certainly DEFAULT_MODEL. With the
+        # default config it can be safely stamped; any other model needs a real rebuild.
+        return True, f"pre-upgrade index (no model recorded) -> {MODEL}"
+    return False, ""
+
+
+def _clear(c):
+    """Drop every chunk/vector/file for a model switch. The Markdown notes stay on disk and are
+    re-indexed, so only the disposable index is discarded."""
+    c.execute("DELETE FROM vec")
+    c.execute("DELETE FROM chunks")
+    c.execute("INSERT INTO fts(fts) VALUES('rebuild')")  # external-content fts: rebuild from now-empty chunks
+    c.execute("DELETE FROM files")
+    # Fact chunks are not vault files, so index() never recreates them. Clearing their map makes the
+    # next sync re-insert every fact under the new model; leaving it would skip them as unchanged.
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='factmap'").fetchone():
+        c.execute("DELETE FROM factmap")
+    c.commit()
+
+
 def index():
     import fcntl
     pathlib.Path(DB).parent.mkdir(parents=True, exist_ok=True)
@@ -155,25 +342,37 @@ def index():
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one writer at a time; a second run just skips
     except BlockingIOError: print("index already running, skipped", flush=True); return
     from fastembed import TextEmbedding
-    c = con(); emb = None
+    c = con()
     disk = {}
     for pre, root in VAULTS.items():
         for p in root.rglob("*.md"):
             rel = pre + str(p.relative_to(root))
             if any(s in rel for s in SKIP): continue
-            st = p.stat(); disk[rel] = f"{st.st_mtime_ns}:{st.st_size}" + (":v2" if rel.startswith(HS) else ":r1" if ROWS and not rel.startswith(SESS) else "")
+            st = p.stat(); tag = "v2" if rel.startswith(HS) else "r1" if ROWS and not rel.startswith(SESS) else ""
+            disk[rel] = f"{st.st_mtime_ns}:{st.st_size}:{tag}+{CHUNK_META}"
     known = dict(c.execute("SELECT path,sig FROM files"))
-    gone = set(known) - set(disk)
+    rebuild, reason = _index_action(c)
+    if rebuild:
+        # Never wipe a good index just because VV_HOME/VV_VAULTS points at an empty or wrong folder.
+        if not disk and (known or c.execute("SELECT count(*) FROM chunks").fetchone()[0]):
+            raise SystemExit(f"refusing to rebuild for {reason}: vault {list(VAULTS)[:3]} is empty. Wrong VV_HOME/VV_VAULT?")
+    gone = set(known) - set(disk)  # vs the index as it is now: a rebuild must not dodge this check
     # Safety: a wrong VV_VAULTS/VV_HOME would silently wipe the whole index. Refuse a mass delete.
     if len(gone) > 20 and len(gone) > 0.2 * max(1, len(known)) and os.environ.get("VV_FORCE") != "1":
         raise SystemExit(f"refusing to drop {len(gone)}/{len(known)} indexed files: vault looks empty or wrong "
                          f"({dict(list({k: str(v) for k, v in VAULTS.items()}.items())[:3])}). "
                          f"Indexed paths still on disk? Set VV_FORCE=1 to override.")
+    if rebuild:
+        print(f"rebuilding index: {reason}", flush=True)
+        _clear(c); known = {}; gone = set()
+    # Stamp the model only after the safety checks, once the vectors in the DB are known to match it.
+    c.execute("INSERT OR REPLACE INTO meta VALUES('model',?)", (MODEL,))
+    c.execute("INSERT OR REPLACE INTO meta VALUES('dim',?)", (str(DIM),))
     for rel in gone:
         drop(c, rel); c.execute("DELETE FROM files WHERE path=?", (rel,))
     todo = [r for r in disk if known.get(r) != disk[r]]
     print(f"{len(todo)} files to (re)index, {len(disk)-len(todo)} unchanged", flush=True)
-    t0 = time.time(); done = 0
+    t0 = time.time(); done = 0; emb = None
     for rel in sorted(todo):
         text = abspath(rel).read_text(encoding="utf-8", errors="replace")
         if rel.startswith(HS): text = drop_observations(text)
@@ -196,7 +395,8 @@ def index():
         if done % 5 == 0 or done == len(todo):
             print(f"  {done}/{len(todo)} files, {time.time()-t0:.0f}s", flush=True)
     c.execute("INSERT INTO fts(fts) VALUES('optimize')") if todo else None
-    c.commit(); print("done", flush=True)
+    n_sup = rebuild_superseded(c)  # cache '## Changed' pairs so searching no longer LIKE-scans every chunk
+    c.commit(); print(f"done ({n_sup} supersede pairs cached)", flush=True)
 
 
 def drop(c, rel):
@@ -219,6 +419,7 @@ def _rank(c, q, pool):
         words = [w for w in words if w.lower() not in STOPWORDS]
     fq = " OR ".join('"%s"' % w.replace('"', "") for w in words if len(w) > 2)
     lists = []
+    vrank = {}
     mode = os.environ.get("VV_MODE", "hybrid")  # hybrid | fts | vec  (ablation / debugging)
     if fq and mode != "vec":
         lists.append([r[0] for r in c.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT ?", (fq, pool))])
@@ -226,18 +427,28 @@ def _rank(c, q, pool):
     if mode != "fts":
       if _EMB is None:
         _EMB = embedder()
-      v = next(iter(_EMB.embed([q])))
-      lists.append([r[0] for r in c.execute("SELECT rowid FROM vec WHERE embedding MATCH ? AND k=? ORDER BY distance", (vec_blob(v), pool))])
+      qe = qprefix(q)
+      v = next(iter(_EMB.embed([qe])))
+      vl = [r[0] for r in c.execute("SELECT rowid FROM vec WHERE embedding MATCH ? AND k=? ORDER BY distance", (vec_blob(v), pool))]
+      lists.append(vl); vrank = {rid: i for i, rid in enumerate(vl)}
     score = {}
     for l in lists:
         for rank, rid in enumerate(l):
             score[rid] = score.get(rid, 0) + 1 / (RRF_K + rank)
-    for rid in list(score):  # curated notes outrank machine-written ones
-        row = c.execute("SELECT path FROM chunks WHERE id=?", (rid,)).fetchone()
-        if row is None: del score[rid]; continue  # orphan vector/FTS row: chunk already deleted
-        path = row[0]
-        score[rid] *= WEIGHT_FACTS if path == "HINDSIGHT/facts" else WEIGHT_HS if path.startswith(HS) else WEIGHT_SESS if path.startswith(SESS) else 1.0
-        if os.environ.get("VV_FIELD") == "1":  # title/path words count more than body words
+    rows = chunk_rows(c, list(score))  # one query, not one per hit
+    for rid in list(score):
+        if rid not in rows: del score[rid]  # orphan vector/FTS row: chunk already deleted
+    for rid, (path, _, text) in rows.items():  # curated notes outrank machine-written ones
+        if path.startswith(FACT_PATH):
+            w = WEIGHT_FACTS
+            if FACT_TYPE_W:
+                w *= FACT_TYPE_W.get(fact_type(path, text), 1.0)
+            score[rid] *= w
+        elif path.startswith(HS):
+            score[rid] *= WEIGHT_HS
+        elif path.startswith(SESS):
+            score[rid] *= WEIGHT_SESS
+        if os.environ.get("VV_FIELD", "1") != "0":  # title/path words count more than body words
             pl = path.lower()
             title_hit = sum(1 for w in words if len(w) > 3 and w.lower() in pl)
             if title_hit:
@@ -247,7 +458,10 @@ def _rank(c, q, pool):
             if m:
                 age = max(0, (datetime.date.today() - datetime.date(*map(int, m.groups()))).days)
                 score[rid] *= max(FLOOR, 0.5 ** (age / HALF_LIFE))
-    return sorted((r for r in score if score[r] > 0), key=score.get, reverse=True)
+    srt = sorted((r for r in score if score[r] > 0), key=lambda r: (score[r], -vrank.get(r, 1e9)), reverse=True)
+    # score dict in rank order: equal scores keep this tie-break. lists = how many half-lists voted,
+    # so search() can normalise confidence when a query has only one half (VV_MODE=fts|vec, empty fts).
+    return srt, {r: score[r] for r in srt}, len(lists)
 
 
 def _rerank(q, hits, c):
@@ -266,111 +480,333 @@ def _rerank(q, hits, c):
 
 SUPERSEDE = float(os.environ.get("VV_SUPERSEDE", "0.5"))  # log chunks quoting only a replaced value
 CHANGE = re.compile(r"`([^`]+)`\s*→\s*`([^`]+)`")
-_SUP = None
+
+
+def _scan_superseded(c):
+    """(old, new) pairs from '## Changed' lines on pages: '- YYYY-MM-DD: `old` → `new` ...'."""
+    out = []
+    for (text,) in c.execute("SELECT text FROM chunks WHERE text LIKE '%→%' AND path NOT LIKE ? AND path NOT LIKE ?", (HS + "%", SESS + "%")):
+        for line in text.splitlines():
+            if re.match(r"\s*- \d{4}-\d{2}(-\d{2})?:", line):
+                for old, new in CHANGE.findall(line):
+                    old, new = old.strip(":").lower(), new.strip(":").lower()
+                    if len(old) >= 4 and old not in new:
+                        out.append((old, new))
+    return out
+
+
+def rebuild_superseded(c):
+    """Build the supersede cache at index time. Pages own the truth; searching only demotes log
+    chunks that still quote a replaced value. Scanning this once per index beats LIKE-scanning
+    every chunk after each data_version change."""
+    c.execute("CREATE TABLE IF NOT EXISTS superseded(old TEXT, new TEXT)")
+    pairs = sorted(set(_scan_superseded(c)))
+    c.execute("DELETE FROM superseded")
+    c.executemany("INSERT INTO superseded VALUES(?,?)", pairs)
+    return len(pairs)
 
 
 def superseded(c):
-    """(old, new) pairs from '## Changed' lines on pages: '- YYYY-MM-DD: `old` → `new` ...'.
-    Pages own the truth; this only demotes log chunks that still quote the old value."""
-    global _SUP
-    ver = (id(c), c.execute("PRAGMA data_version").fetchone()[0])  # per collection; refreshed after the index changes
-    if _SUP is None or _SUP[0] != ver:
-        _SUP = [ver]
-        for (text,) in c.execute("SELECT text FROM chunks WHERE text LIKE '%→%' AND path NOT LIKE ? AND path NOT LIKE ?", (HS + "%", SESS + "%")):
-            for line in text.splitlines():
-                if re.match(r"\s*- \d{4}-\d{2}(-\d{2})?:", line):
-                    for old, new in CHANGE.findall(line):
-                        old, new = old.strip(":").lower(), new.strip(":").lower()
-                        if len(old) >= 4 and old not in new:
-                            _SUP.append((old, new))
-        _SUP = [ver] + sorted(set(_SUP[1:]))
-    return _SUP[1:]
+    """Cached pairs; a DB indexed before the cache table existed falls back to the scan (memoised
+    per thread + data_version, so a read-only searcher still works on an old index)."""
+    try:
+        return c.execute("SELECT old,new FROM superseded").fetchall()
+    except sqlite3.OperationalError:  # no such table
+        ver = (id(c), c.execute("PRAGMA data_version").fetchone()[0])
+        sup = getattr(_TLS, "sup", None)
+        if sup is None or sup[0] != ver:
+            sup = _TLS.sup = [ver] + sorted(set(_scan_superseded(c)))
+        return sup[1:]
 
 
-def search(q, k=8, pool=40, alts=(), coll="main"):
+def chunk_rows(c, ids):
+    """One query for many chunk rows (id -> (path, n, text)); ranking used to do N+1 lookups."""
+    ids = list(dict.fromkeys(ids))
+    out = {}
+    for i in range(0, len(ids), 400):
+        part = ids[i:i + 400]
+        for rid, path, n, text in c.execute(
+                "SELECT id,path,n,text FROM chunks WHERE id IN (%s)" % ",".join("?" * len(part)), part):
+            out[rid] = (path, n, text)
+    return out
+
+
+def search(q, k=8, pool=40, alts=(), coll=None, rerank=None, meta=None):
     """q plus optional keyword rewrites (alts); each ranked separately, then fused by RRF.
-    Benchmarked: +3/64 on the vault eval vs q alone, ~0.1 s/query."""
-    if coll not in _CONS: _CONS[coll] = con(coll_db(coll))  # setdefault(.., con()) opened a new connection per search
-    c = _CONS[coll]
+    Benchmarked: +3/64 on the vault eval vs q alone, ~0.1 s/query.
+    rerank=None uses the configured default; False forces the fast path (no cross-encoder);
+    True asks for the reranker (a no-op when VV_RERANKER is empty).
+    meta, when a dict is passed, receives the best fused score among the returned hits, its
+    normalised value and the top1-top2 gap, so a caller can decide whether to escalate (deep
+    rerank) or rewrite. The reranker reorders the hits, but never changes these values."""
+    coll = coll or default_coll()
+    cons = thread_cons()
+    c = cons.get(coll)
+    if c is None: c = cons[coll] = con(coll_db(coll), ro=True)  # search never writes the index
+    check_identity(c)
     qs = [q] + [a for a in alts if a.strip()]
+    nlists = 0
     if len(qs) == 1:
-        ranked = _rank(c, q, pool); score = {rid: 1 / (60 + r) for r, rid in enumerate(ranked)}
+        ranked, score, nlists = _rank(c, q, pool)
     else:
         score = {}
         for qq in qs:
-            for r, rid in enumerate(_rank(c, qq, pool)[:40]):
+            for r, rid in enumerate(_rank(c, qq, pool)[0][:40]):
                 score[rid] = score.get(rid, 0) + 1 / (60 + r)
     sup = superseded(c) if SUPERSEDE < 1 else []
+    rows = chunk_rows(c, list(score))  # every candidate chunk in one query
+    for rid in list(score):  # orphan row: chunk deleted since it was ranked
+        if rid not in rows: del score[rid]
     if sup:
         for rid in sorted(score, key=score.get, reverse=True)[:pool]:
-            path, text = c.execute("SELECT path,text FROM chunks WHERE id=?", (rid,)).fetchone()
+            path, _, text = rows[rid]
             if path.startswith((HS, SESS)):
                 t = text.lower()
                 if any(o in t and n not in t for o, n in sup):
                     score[rid] *= SUPERSEDE
     if os.environ.get("VV_BOOST") == "1":  # chunks containing the question's id-like tokens (digits, _ . -) move up
-        toks = [w.lower() for w in re.findall(r"[\w\-.#:]+", q) if len(w) > 2 and re.search(r"[\d_.\-#:]", w)]
+        toks = [w.lower() for w in re.findall(r"[\w\-#.:]+", q) if len(w) > 2 and re.search(r"[\d_.\-#:]", w)]
         if toks:
             for rid in sorted(score, key=score.get, reverse=True)[:pool]:
-                t = c.execute("SELECT text FROM chunks WHERE id=?", (rid,)).fetchone()[0].lower()
+                t = rows[rid][2].lower()
                 score[rid] *= 1 + 0.5 * sum(tk in t for tk in toks) / len(toks)
     ranked = sorted(score, key=score.get, reverse=True)
-    if RERANK_MODEL:
-        top_hits = []
-        for rid in ranked[:RERANK_N]:
-            row = c.execute("SELECT path,n,text FROM chunks WHERE id=?", (rid,)).fetchone()
-            if row: top_hits.append((score[rid], rid) + row)
+    if RERANK_MODEL and rerank is not False:
+        top_hits = [(score[rid], rid) + rows[rid] for rid in ranked[:RERANK_N] if rid in rows]
         ranked = [h[1] for h in _rerank(q, top_hits, c)] + ranked[RERANK_N:]  # keep the tail: k > N must not shrink
-    if os.environ.get("VV_DEDUP") == "1":  # drop chunks that mostly repeat a higher-ranked one
-        keep, sigs = [], []
-        for rid in ranked[:max(k * 4, 20)]:
-            t = c.execute("SELECT text FROM chunks WHERE id=?", (rid,)).fetchone()[0]
-            sig = set(re.findall(r"\w+", t.lower()))
-            if any(len(sig & s) / max(1, len(sig | s)) > 0.7 for s in sigs):
+    dedup = os.environ.get("VV_DEDUP") == "1"
+    if dedup or PATHCAP:  # one pass over the candidates: a filtered-out chunk must not shrink k
+        keep, sigs, per = [], [], {}
+        for rid in (ranked[:max(k * 4, 20)] if dedup else ranked):
+            p, _, t = rows[rid]
+            capped = bool(PATHCAP) and not p.startswith(FACT_PATH)  # mirror chunks are one record each
+            if capped and per.get(p, 0) >= PATHCAP:
                 continue
-            sigs.append(sig); keep.append(rid)
+            if dedup:  # drop chunks that mostly repeat a higher-ranked one
+                sig = set(re.findall(r"\w+", t.lower()))
+                if any(len(sig & s) / max(1, len(sig | s)) > 0.7 for s in sigs):
+                    continue
+                sigs.append(sig)
+            if capped: per[p] = per.get(p, 0) + 1
+            keep.append(rid)
             if len(keep) >= k: break
         ranked = keep
+    if meta is not None:  # confidence for "is this good enough, or should the caller escalate?"
+        # Fused scores of the returned hits, not their reranked positions: the cross-encoder above
+        # reorders them, but "confidence" is defined on the fusion score in both modes.
+        vals = sorted((score[r] for r in ranked), reverse=True)
+        top = vals[0] if vals else 0.0
+        nxt = vals[1] if len(vals) > 1 else 0.0
+        # best reachable fused score: one vote per list that actually ran, both at rank #1
+        best = max(1, nlists) / RRF_K if len(qs) == 1 else len(qs) / 60.0
+        meta.update(top=top, conf=min(1.0, top / best) if best > 0 else 0.0,
+                    gap=max(0.0, (top - nxt) / top) if top > 0 else 0.0)
     out = []
     for rid in ranked[:k]:
-        path, n, text = c.execute("SELECT path,n,text FROM chunks WHERE id=?", (rid,)).fetchone()
+        path, n, text = rows[rid]
         out.append((score[rid], path, n, text))
     return out
 
 
-if __name__ == "__main__":
+def request(req):
+    """One daemon request dict -> reply text. op: 'search' (default), 'health' or 'ping'.
+    Raises on bad input; the serve loop turns that into an 'ERR <msg>' reply."""
+    op = req.get("op") or "search"
+    coll = str(req.get("coll") or default_coll())
+    if op == "ping":
+        return "OK"
+    if op == "health":
+        return json.dumps(health(coll))
+    if op != "search":
+        raise ValueError(f"unknown op {op!r}; use 'search' or 'health'")
+    if coll in _UNAVAILABLE:  # built with another model: say why, do not answer from the wrong index
+        raise ValueError(f"collection {coll!r} is unavailable: {_UNAVAILABLE[coll]}")
+    q = str(req.get("q") or "")
+    if not q.strip():
+        raise ValueError("q is required")
+    k = max(1, min(int(req.get("k") or 8), 50))
+    chars = max(80, min(int(req.get("chars") or 500), 4000))  # excerpt chars, not the ranking pool
+    meta = {}
+    hits = search(q, k, alts=req.get("alts") or [], coll=coll, rerank=req.get("rerank"), meta=meta)
+    head = f"# confidence {meta['conf']:.2f}  gap {meta['gap']:.2f}\n" if CONF and hits else ""
+    return head + "".join(f"### {p} #{n}  ({s:.4f})\n{t[:chars].strip()}\n\n" for s, p, n, t in hits)
+
+
+HARNESSES = ("hermes", "opencode", "codex", "claude", "pi")
+MCP_PATH = pathlib.Path(__file__).resolve().parent.parent / "mcp" / "neurovault_mcp.py"
+
+
+def _abs(p):
+    return os.path.abspath(os.path.expanduser(str(p)))
+
+
+def mcp_env():
+    """Environment an MCP client needs to launch this checkout's server with the same layout."""
+    env = {
+        "NEUROVAULT_SOCK": _abs(os.environ.get("VV_SOCK", DB + ".sock")),
+        "NEUROVAULT_DB": _abs(DB),
+        "NEUROVAULT_COLLECTION": os.environ.get("VV_COLL") or collection_names()[0],
+        "NEUROVAULT_ROOTS": ",".join(_abs(r) for r in VAULTS.values()),
+        "NEUROVAULT_MODEL": MODEL,
+        "NEUROVAULT_DIM": str(DIM),
+    }
+    if os.environ.get("VV_COLLECTIONS"):
+        env["NEUROVAULT_COLLECTIONS"] = os.environ["VV_COLLECTIONS"]
+    if RERANK_MODEL:
+        env["NEUROVAULT_RERANKER"] = RERANK_MODEL
+    return env
+
+
+def mcp_config(harness):
+    """Config snippet for one harness, with absolute paths for this machine.
+    Returns a dict except for codex, whose config file is TOML."""
+    h = str(harness or "").strip().lower()
+    if h not in HARNESSES:
+        raise ValueError(f"unknown harness {h!r}; choose from: {', '.join(HARNESSES)}")
+    cmd = [sys.executable, str(MCP_PATH)]
+    env = mcp_env()
+    if h == "hermes":  # ~/.hermes/config.yaml "mcp_servers:" (JSON is valid YAML)
+        return {"mcp_servers": {"neurovault": {"command": cmd[0], "args": cmd[1:], "env": env}}}
+    if h == "opencode":  # opencode.json v2 schema: mcp.servers.<name>, command is an array, env is "environment"
+        return {"mcp": {"servers": {"neurovault": {"type": "local", "command": cmd,
+                                                  "environment": env, "protocol": "legacy"}}}}
+    if h in ("claude", "pi"):  # .mcp.json / ~/.pi/agent/mcp.json
+        return {"mcpServers": {"neurovault": {"command": cmd[0], "args": cmd[1:], "env": env}}}
+    # codex: ~/.codex/config.toml
+    envs = ", ".join(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in env.items())
+    args = ", ".join(json.dumps(a) for a in cmd[1:])
+    return "\n".join(["[mcp_servers.neurovault]", f"command = {json.dumps(cmd[0])}",
+                      f"args = [{args}]", f"env = {{ {envs} }}", ""])
+
+
+def sock_mode():
+    """Socket permissions: 0600 by default (same user only); VV_SOCK_MODE=660 for a shared group."""
+    raw = os.environ.get("VV_SOCK_MODE", "600")
+    try:
+        m = int(raw, 8)
+    except ValueError:
+        raise SystemExit(f"VV_SOCK_MODE={raw!r} is not octal: use 600 (default) or 660")
+    if m not in (0o600, 0o660):
+        raise SystemExit(f"VV_SOCK_MODE={raw!r} not allowed: use 600 (default) or 660 (shared group)")
+    return m
+
+
+def daemon_alive(sock):
+    """True when a listener answers on the socket. connect() alone proves it: a socket file left by a
+    crash gives ECONNREFUSED. Anything ambiguous counts as alive, so we never steal a busy daemon."""
+    import socket as _socket
+    cl = _socket.socket(_socket.AF_UNIX); cl.settimeout(5.0)
+    try:
+        cl.connect(sock)
+        return True
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        return True
+    finally:
+        cl.close()
+
+
+def _worker_loop(jobs):
+    """One worker thread: own DB connection (thread_cons), so a 1 s rerank in one request does not
+    block the others; requests that sat in the queue say so in the reply."""
+    while True:
+        t0, cn = jobs.get()
+        try:
+            cn.settimeout(30)  # a client that connects and never asks must not pin a worker
+            req = json.loads(cn.makefile("r").readline())
+            out = request(req)
+            waited_ms = (time.monotonic() - t0) * 1000
+            if (req.get("op") or "search") == "search" and waited_ms >= QUEUE_NOTICE_MS:
+                out = out.rstrip("\n") + f"\n\n(queued {waited_ms:.0f} ms before this search)\n"
+            cn.sendall(out.encode())
+        except (Exception, SystemExit) as e:  # SystemExit = identity guard: answer ERR, keep serving
+            try: cn.sendall(f"ERR {e}".encode())
+            except OSError: pass
+        finally:
+            cn.close()
+
+
+def _serve():
+    import socket, queue, fcntl
+    sock = os.environ.get("VV_SOCK", DB + ".sock")
+    mode = sock_mode()
+    # One daemon per socket: an flock held for the process lifetime. Probe before unlinking, so a
+    # second `serve` (or a test) can never steal the live daemon's socket.
+    lockf = open(sock + ".lock", "a+")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"serve: another daemon holds {sock} (lock file {sock}.lock); not starting")
+    if os.path.exists(sock):
+        if daemon_alive(sock):
+            raise SystemExit(f"serve: a daemon already answers on {sock}; not starting a second one "
+                             f"(stop it first, or point VV_SOCK elsewhere)")
+        os.unlink(sock)  # stale socket left by a crash: nobody answers, safe to replace
+    srv = socket.socket(socket.AF_UNIX); srv.bind(sock); os.chmod(sock, mode); srv.listen(64)
+    ino = os.stat(sock).st_ino
+
+    def bye(*_):
+        """Clean stop: close the listener and remove our socket, so clients see it gone rather than
+        a stale file. A replacement daemon's socket is left alone (different inode)."""
+        try: srv.close()
+        except OSError: pass
+        try:
+            if os.stat(sock).st_ino == ino: os.unlink(sock)
+        except OSError: pass
+        raise SystemExit(0)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(_sig, bye)
+    colls = collection_names()
+    for cc in colls:  # a collection built with another model is skipped, not fatal
+        try: search("warmup", 1, coll=cc)
+        except SystemExit as e:
+            _UNAVAILABLE[cc] = str(e)
+            print(f"skipping collection {cc!r}: {e}", flush=True)
+    # preload cross-encoder if enabled
+    if RERANK_MODEL:
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+        global _RERANKER
+        _RERANKER = TextCrossEncoder(model_name=RERANK_MODEL)
+        print(f"preloaded reranker: {RERANK_MODEL}", flush=True)
+    jobs = queue.Queue(maxsize=WORKERS * 8)  # bounded: a full queue slows accept instead of hoarding sockets
+    for _ in range(WORKERS):
+        threading.Thread(target=_worker_loop, args=(jobs,), daemon=True).start()
+    print(f"serving {', '.join(colls)} on {sock} (mode {oct(mode)[2:]}, {WORKERS} workers)", flush=True)
+    while True:
+        try:
+            cn, _ = srv.accept()
+        except OSError:  # EINTR
+            continue
+        jobs.put((time.monotonic(), cn))  # the wait from here to a worker is reported in the reply
+
+
+def main(argv=None):
+    """CLI: index / stats / search / serve / health / mcp-config (also `python -m neurovault`)."""
     ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("q", nargs="*"); ap.add_argument("-k", type=int, default=8)
     ap.add_argument("-a", "--alt", action="append", default=[], help="keyword rewrite of the question; repeat 2-3x")
-    ap.add_argument("-c", "--coll", default=os.environ.get("VV_COLL", "main"))
-    a = ap.parse_args()
-    if a.cmd not in ("index", "stats", "serve", "search"):
+    ap.add_argument("-c", "--coll", default=None, help="collection name (default: VV_COLL, else the first configured)")
+    a = ap.parse_args(argv)
+    if a.cmd not in ("index", "stats", "serve", "search", "health", "mcp-config"):
         # bare query: `neurovault "how do I deploy"` == `neurovault search "how do I deploy"`
         a.q = [a.cmd] + a.q; a.cmd = "search"
     if a.cmd == "index": index()
     elif a.cmd == "stats":
-        c = con(); print(c.execute("SELECT count(*) FROM files").fetchone(), c.execute("SELECT count(*) FROM chunks").fetchone())
+        try: c = con(ro=True)  # read-only: stats must never create or migrate an index
+        except sqlite3.OperationalError as e: raise SystemExit(f"stats: cannot read {DB}: {e}")
+        print(c.execute("SELECT count(*) FROM files").fetchone(), c.execute("SELECT count(*) FROM chunks").fetchone())
+    elif a.cmd == "health":
+        try: print(json.dumps(health(a.coll, daemon=False), indent=2))
+        except sqlite3.OperationalError as e: raise SystemExit(f"health: cannot read {DB}: {e}")
+    elif a.cmd == "mcp-config":
+        if not a.q:
+            raise SystemExit("usage: neurovault mcp-config <hermes|opencode|codex|claude|pi>")
+        try: out = mcp_config(a.q[0])
+        except ValueError as e: raise SystemExit(str(e))
+        print(out if isinstance(out, str) else json.dumps(out, indent=2))
     elif a.cmd == "serve":  # warm server: model stays loaded, searches answer in ~20 ms (socket = VV_SOCK or DB + ".sock")
-        import socket, json
-        sock = os.environ.get("VV_SOCK", DB + ".sock")
-        if os.path.exists(sock): os.unlink(sock)
-        srv = socket.socket(socket.AF_UNIX); srv.bind(sock); os.chmod(sock, 0o600); srv.listen(8)
-        colls = [x.split("=", 1)[0] for x in os.environ.get("VV_COLLECTIONS", "").split(",") if "=" in x] or ["main"]
-        for cc in colls: search("warmup", 1, coll=cc)
-        # preload cross-encoder if enabled
-        if RERANK_MODEL:
-            from fastembed.rerank.cross_encoder import TextCrossEncoder
-            _RERANKER = TextCrossEncoder(model_name=RERANK_MODEL)
-            print(f"preloaded reranker: {RERANK_MODEL}", flush=True)
-        while True:
-            cn, _ = srv.accept()
-            try:
-                req = json.loads(cn.makefile("r").readline())
-                out = "".join(f"### {p} #{n}  ({s:.4f})\n{t[:500].strip()}\n\n" for s, p, n, t in search(req["q"], req["k"], alts=req.get("alts", []), coll=req.get("coll", "main")))
-                cn.sendall(out.encode())
-            except Exception as e:
-                cn.sendall(f"ERR {e}".encode())
-            finally:
-                cn.close()
+        _serve()
     elif a.cmd == "search":
         q = " ".join(a.q)
         try:  # fast path: warm server; any failure -> load the model here instead
@@ -383,3 +819,7 @@ if __name__ == "__main__":
         except (OSError, ValueError): pass
         for s, p, n, t in search(q, a.k, alts=a.alt, coll=a.coll):
             print(f"### {p} #{n}  ({s:.4f})\n{t[:500].strip()}\n")
+
+
+if __name__ == "__main__":
+    main()

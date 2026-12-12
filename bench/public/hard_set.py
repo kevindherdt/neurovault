@@ -25,10 +25,19 @@ NOTES = {
     "Sessions/2026-04 log.md": "# April log\n- 2026-04-02: Had a long chat about whether to adopt a second cat. Decided against it for now.\n- 2026-04-11: Dropped the old laptop off at the recycling centre.\n- 2026-04-19: Finally renamed the shared drive to team-archive.\n",
     "Work/Team drive.md": "# Team drive\nThe shared document store lives at team-archive. Everyone in the design group has write access; contractors are read-only.\n",
     "Life/Recovery.md": "# Account recovery\nIf the password manager locks me out, the emergency kit is in the fireproof tin on the top shelf of the study.\n",
+    # more table rows (row label does not repeat the question's words)
+    "Travel/Train passes.md": "# Train passes\n| Pass | Price | Valid |\n|---|---|---|\n| Weekend Rover | 34 euro | Saturday and Sunday |\n| Early Bird | 19 euro | before 09:00 |\n| Flex Return | 52 euro | any train |\n",
+    "Home/Utilities.md": "# Utilities\n| Utility | Monthly | Contract |\n|---|---|---|\n| Eneco | 74 euro | until 2027 |\n| Waterlink | 22 euro | rolling |\n| Fibrelink | 41 euro | until 2026 |\n",
+    # more renames recorded in a log, current name also on a page
+    "Sessions/2026-05 log.md": "# May log\n- 2026-05-06: Renamed the office print queue from print-legacy.lan to print-hub.internal.\n- 2026-05-12: Ordered new toner for the laser printer.\n- 2026-05-24: Archived last year's travel receipts.\n",
+    "Work/Print queue.md": "# Print queue\nThe office print queue is reachable at print-hub.internal. Jobs are cleared nightly, so long runs are better started in the morning.\n",
+    "Sessions/2026-06 log.md": "# June log\n- 2026-06-03: Renamed locker bay-3 to bay-7 after the depot renumbered the bays.\n- 2026-06-18: Renamed the guest network from sparrow-net to hummingbird-guest.\n- 2026-06-27: Renewed the domain for another year.\n",
+    "Life/Locker.md": "# Locker\nThe depot locker is registered as bay-7. The keyring holds the door tag.\n",
+    "Home/Guest wifi.md": "# Guest wifi\nThe guest network is now called hummingbird-guest. The password is on the fridge note.\n",
 }
 
-# (kind, question, expected, stale)
-QUESTIONS = [
+# Original 23: must all pass at recall@1 once the engine handles the two shapes.
+ORIGINAL_QUESTIONS = [
     # distractors: must pick the right sibling
     ("distract", "what does the beagle eat", "lamb kibble", None),
     ("distract", "what is the policy number on the e-bike cover", "FV-30417", None),
@@ -59,3 +68,17 @@ QUESTIONS = [
     # decisions
     ("decision", "did I decide to get another cat", "Decided against", None),
 ]
+
+# Same two shapes on new notes, so a fix cannot be tuned to the original two items.
+NEW_QUESTIONS = [
+    ("table-new", "how much does the early booking train ticket cost", "19 euro", None),
+    ("table-new", "which train pass works at any departure time", "Flex Return", None),
+    ("table-new", "how much is the monthly bill for water", "22 euro", None),
+    ("table-new", "how much is the monthly internet bill", "41 euro", None),
+    ("rename-new", "what is the office print queue called now", "print-hub", None),
+    ("rename-new", "what is my storage locker called now", "bay-7", None),
+    ("rename-new", "what is the guest network called now", "hummingbird", None),
+    ("rename-new", "which name did the old guest network get replaced by", "hummingbird", None),
+]
+
+QUESTIONS = ORIGINAL_QUESTIONS + NEW_QUESTIONS

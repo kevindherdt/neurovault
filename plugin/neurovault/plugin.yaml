@@ -8,10 +8,11 @@ license: MIT
 author: Kevin De Herdt
 tags: [memory, markdown, search, sqlite, offline]
 description: >-
-  Local, $0 memory search over a folder of plain Markdown notes (word + meaning, ~0.1 s, no LLM at
-  query time). Optional short fact notes from a note-writer backend (Hindsight, Honcho, local model)
-  can be mirrored into the same index hourly. Falls back to word-only search if the daemon is down.
-  Optional cross-encoder reranking (jina-reranker-v1-turbo-en) boosts accuracy to 150/172.
+  Local, $0 memory search over a folder of plain Markdown notes (word + meaning, ~0.1-0.3 s fast,
+  no LLM at query time). Optional short fact notes from a note-writer backend (Hindsight, Honcho,
+  local model) can be mirrored into the same index hourly. If the daemon is unreachable it falls
+  back to word-only search and labels the answer "degraded: word-only"; daemon errors are returned
+  as errors instead of hidden. depth='deep' opts into the cross-encoder rerank (~1-3 s).
 provides_tools:
   - neurovault_search
 config_schema:

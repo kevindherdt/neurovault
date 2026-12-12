@@ -1,5 +1,6 @@
-"""Front-door tests: FTS fallback in the plugin and MCP adapter, MCP protocol, sync_facts guard."""
-import importlib.util, json, os, sqlite3, subprocess, sys, tempfile, unittest
+"""Front-door tests: honest errors, read containment, health, fast/deep, MCP protocol, sync guard,
+model-switch guard."""
+import importlib.util, hashlib, json, os, socket, sqlite3, subprocess, sys, tempfile, threading, unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -18,9 +19,57 @@ def make_db(p):
     c.commit(); c.close()
 
 
+class FakeDaemon:
+    """A real unix socket: records each request, replies with `reply`, `err`, or an echo of the request."""
+
+    def __init__(self, reply=b"### a.md #0  (1.0000)\nHome Assistant port is 8123\n\n", err=None, echo=False):
+        self.path = os.path.join(tempfile.mkdtemp(), "s.sock")
+        self.srv = socket.socket(socket.AF_UNIX); self.srv.bind(self.path); self.srv.listen(4)
+        self.reply, self.err, self.echo, self.seen = reply, err, echo, []
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                cn, _ = self.srv.accept()
+            except OSError:
+                return
+            try:
+                line = cn.makefile("r").readline()
+                if not line:
+                    continue
+                req = json.loads(line); self.seen.append(req)
+                if self.err is not None:
+                    cn.sendall(f"ERR {self.err}\n".encode())
+                elif self.echo:
+                    cn.sendall((json.dumps(req) + "\n").encode())
+                else:
+                    cn.sendall(self.reply)
+            finally:
+                cn.close()
+
+    def close(self):
+        self.srv.close()
+
+
 class Doors(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp(); self.db = os.path.join(self.d, "i.db"); make_db(self.db)
+
+    def tearDown(self):
+        for x in getattr(self, "_daemons", []):
+            x.close()
+
+    def daemon(self, **kw):
+        d = FakeDaemon(**kw); self._daemons = getattr(self, "_daemons", []) + [d]; return d
+
+    # ---------- plugin ----------
+    def _with_env(self, **kv):
+        """Set VV_* vars for the duration of a test (load() reads them at import time)."""
+        saved = {k: os.environ.get(k) for k in ("VV_DB", "VV_HOME", "VV_MODEL", "VV_DIM")}
+        os.environ.update(kv)
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in saved.items()])
 
     def test_plugin_fallback(self):
         m = load("plugin/neurovault/__init__.py", "nvp")
@@ -30,18 +79,164 @@ class Doors(unittest.TestCase):
         self.assertIn("error", m.handle_search({"query": "x"}))  # not configured
         self.assertIn("required", m.handle_search({}))
 
+    def test_plugin_degraded_only_when_unreachable(self):
+        m = load("plugin/neurovault/__init__.py", "nvp2")
+        m._state["get"] = lambda: {"socket": os.path.join(self.d, "nope.sock"), "db": self.db}
+        out = m.handle_search({"query": "Home Assistant port"})
+        self.assertTrue(out.startswith("degraded: word-only (daemon unreachable"), out)
+        self.assertIn("a.md", out)
+
+    def test_plugin_daemon_error_is_an_error(self):
+        m = load("plugin/neurovault/__init__.py", "nvp3")
+        d = self.daemon(err="unknown collection 'nope'; configured: main")
+        m._state["get"] = lambda: {"socket": d.path, "db": self.db}
+        out = json.loads(m.handle_search({"query": "port", "collection": "nope"}))
+        self.assertIn("daemon error", out["error"])
+        self.assertIn("unknown collection", out["error"])
+
+    def test_plugin_fast_by_default_and_deep_on_request(self):
+        m = load("plugin/neurovault/__init__.py", "nvp4")
+        d = self.daemon(echo=True)
+        m._state["get"] = lambda: {"socket": d.path, "db": self.db}
+        m.handle_search({"query": "port"})
+        m.handle_search({"query": "port", "depth": "deep", "chars": 4000})
+        self.assertIs(d.seen[0]["rerank"], False)
+        self.assertEqual(d.seen[0]["chars"], 500)
+        self.assertIs(d.seen[1]["rerank"], True)
+        self.assertEqual(d.seen[1]["chars"], 4000)
+        self.assertIn("error", json.loads(m.handle_search({"query": "x", "depth": "slow"})))
+
+    # ---------- MCP ----------
+
     def test_mcp(self):
         m = load("mcp/neurovault_mcp.py", "nvm")
-        m.DB = self.db
-        self.assertIn("a.md", m.do_search({"query": "port 8123"}))
+        m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = ""  # never inherit the developer's live daemon
+        self.assertIn("a.md", m.do_search({"query": "port 8123"})[0])
         self.assertEqual(m.handle({"method": "tools/list", "id": 1})["tools"][0]["name"], "neurovault_search")
-        self.assertEqual(m.handle({"method": "initialize", "id": 1, "params": {}})["serverInfo"]["name"], "neurovault")
+        init = m.handle({"method": "initialize", "id": 1, "params": {}})
+        self.assertEqual(init["serverInfo"]["name"], "neurovault")
+        self.assertTrue(init["instructions"])  # tells the agent when to call which tool
         self.assertIsNone(m.handle({"method": "nope", "id": 2}))
 
     def test_mcp_stdio(self):
-        msgs = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
-        out = subprocess.run([sys.executable, os.path.join(ROOT, "mcp/neurovault_mcp.py")], input=msgs, capture_output=True, text=True, timeout=20).stdout
-        self.assertEqual(json.loads(out)["result"]["tools"][0]["name"], "neurovault_search")
+        msgs = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' \
+               '{"jsonrpc":"2.0","id":2,"method":"bogus"}\n'
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "mcp/neurovault_mcp.py")], input=msgs,
+                             capture_output=True, text=True, timeout=20).stdout.splitlines()
+        self.assertEqual(json.loads(out[0])["result"]["tools"][0]["name"], "neurovault_search")
+        self.assertEqual(json.loads(out[1])["error"]["code"], -32601)  # unknown method gets a reply
+
+    def test_mcp_degraded_only_when_unreachable(self):
+        m = load("mcp/neurovault_mcp.py", "nvm2")
+        m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = os.path.join(self.d, "nope.sock")
+        text, err = m.do_search({"query": "Home Assistant port"})
+        self.assertFalse(err)
+        self.assertTrue(text.startswith("degraded: word-only (daemon unreachable"), text)
+        self.assertIn("a.md", text)
+
+    def test_mcp_daemon_error_is_not_degraded(self):
+        m = load("mcp/neurovault_mcp.py", "nvm3")
+        m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = self.daemon(err="daemon exploded").path
+        text, err = m.do_search({"query": "port"})
+        self.assertTrue(err)
+        self.assertTrue(text.startswith("error: daemon error:"), text)
+        self.assertIn("daemon exploded", text)
+
+    def test_mcp_fast_deep_and_chars(self):
+        m = load("mcp/neurovault_mcp.py", "nvm4")
+        d = self.daemon(echo=True)
+        m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = d.path
+        m.do_search({"query": "port"})
+        m.do_search({"query": "port", "depth": "deep", "chars": 4000, "limit": 20})
+        self.assertIs(d.seen[0]["rerank"], False)
+        self.assertEqual((d.seen[0]["k"], d.seen[0]["chars"]), (5, 500))
+        self.assertIs(d.seen[1]["rerank"], True)
+        self.assertEqual((d.seen[1]["k"], d.seen[1]["chars"]), (20, 4000))
+        self.assertTrue(m.do_search({"query": "port", "depth": "slow"})[1])
+
+    def test_mcp_health(self):
+        m = load("mcp/neurovault_mcp.py", "nvm5")
+        d = self.daemon(reply=json.dumps({"chunks": 2, "files": 1, "daemon": True}).encode())
+        m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = d.path
+        text, err = m.do_health({})
+        self.assertFalse(err); self.assertEqual(json.loads(text)["chunks"], 2)
+        m.SOCK = os.path.join(self.d, "nope.sock")
+        text, err = m.do_health({})
+        self.assertFalse(err)
+        self.assertTrue(text.startswith("degraded: daemon unreachable"))
+        self.assertFalse(json.loads(text.split("\n", 1)[1])["daemon"])
+        m.SOCK = self.daemon(err="unknown op 'health'").path  # old daemon: local facts, reason kept
+        text, err = m.do_health({})
+        self.assertFalse(err)
+        self.assertIn("daemon error: unknown op", json.loads(text)["daemon_error"])
+
+    def test_read_containment(self):
+        m = load("mcp/neurovault_mcp.py", "nvm6")
+        vault = os.path.join(self.d, "vault"); os.makedirs(os.path.join(vault, "Folder"))
+        note = os.path.join(vault, "Folder", "Note.md")
+        with open(note, "w") as f: f.write("hello port 8123")
+        outside = os.path.join(self.d, "secret.md")
+        with open(outside, "w") as f: f.write("secret")
+        os.symlink(outside, os.path.join(vault, "evil.md"))
+        m.ROOTS = [os.path.realpath(vault)]
+        self.assertEqual(m.do_read({"path": "Folder/Note.md"}), ("hello port 8123", False))
+        self.assertEqual(m.do_read({"path": note})[0], "hello port 8123")  # absolute path inside is fine
+        self.assertTrue(m.do_read({"path": "../secret.md"})[0].startswith("error: path may not contain"))
+        self.assertTrue(m.do_read({"path": outside})[0].startswith("error: no note"))
+        self.assertTrue(m.do_read({"path": "evil.md"})[0].startswith("error: no note"))  # symlink escape
+        self.assertEqual(m.do_read({"path": "Folder/Note.md", "max_chars": 5})[0].splitlines()[0], "hello")
+        self.assertIn("truncated", m.do_read({"path": "Folder/Note.md", "max_chars": 5})[0])
+        self.assertIn("required", m.do_read({})[0])
+        m.ROOTS = []
+        self.assertIn("no vault roots configured", m.do_read({"path": "x.md"})[0])
+
+    def test_coll_db_rejects_unknown(self):
+        v = load("neurovault/vaultvec.py", "vv_test")
+        old = os.environ.pop("VV_COLLECTIONS", None)
+        try:
+            self.assertEqual(v.coll_db("main"), v.DB)
+            with self.assertRaises(ValueError): v.coll_db("other")
+            os.environ["VV_COLLECTIONS"] = "main=/tmp/a.db,other=/tmp/b.db"
+            self.assertEqual(v.coll_db("other"), "/tmp/b.db")
+            with self.assertRaises(ValueError): v.coll_db("nope")
+        finally:
+            os.environ.pop("VV_COLLECTIONS", None)
+            if old is not None: os.environ["VV_COLLECTIONS"] = old
+
+    def test_mcp_config_shape(self):
+        v = load("neurovault/vaultvec.py", "vv_cfg")
+        oc = v.mcp_config("opencode")
+        srv = oc["mcp"]["servers"]["neurovault"]
+        self.assertEqual(srv["type"], "local")
+        self.assertIsInstance(srv["command"], list)  # v2: array, not a string
+        self.assertIn("environment", srv)
+        self.assertNotIn("mcpServers", oc)
+        self.assertEqual(set(srv) - {"type", "command", "environment", "protocol"}, set())  # schema allows no extra
+        self.assertIsInstance(v.mcp_config("claude")["mcpServers"]["neurovault"]["command"], str)
+        self.assertIn("[mcp_servers.neurovault]", v.mcp_config("codex"))
+        self.assertIn("mcp_servers", v.mcp_config("hermes"))
+        with self.assertRaises(ValueError): v.mcp_config("cursor")
+
+    def test_unknown_collection_is_an_error(self):
+        m = load("mcp/neurovault_mcp.py", "nvm_coll")
+        m.SOCK = ""; m.DB = self.db; m.COLLECTIONS = {}
+        text, err = m.do_search({"query": "home port", "collection": "nope"})
+        self.assertTrue(err, text)
+        self.assertIn("unknown collection", text)
+        h, err = m.do_health({"collection": "nope"})
+        self.assertTrue(err, h)
+
+    def test_engine_coll_db_rejects_unknown(self):
+        os.environ["VV_COLLECTIONS"] = "main=/tmp/x.db,other=/tmp/y.db"
+        try:
+            v = load("neurovault/vaultvec.py", "vv_cons")
+            self.assertEqual(v.coll_db("other"), "/tmp/y.db")
+            with self.assertRaises(ValueError) as cm: v.coll_db("nope")
+            self.assertIn("unknown collection", str(cm.exception))
+            self.assertEqual(v.default_coll(), "main")
+            os.environ["VV_COLL"] = "other"; self.assertEqual(v.default_coll(), "other")
+        finally:
+            os.environ.pop("VV_COLLECTIONS", None); os.environ.pop("VV_COLL", None)
 
     def test_sync_guard(self):
         """An empty bank reply must not wipe the mirrored facts."""
@@ -50,10 +245,215 @@ class Doors(unittest.TestCase):
         c.execute("INSERT INTO factmap VALUES('f1',1,'x')"); c.commit(); c.close()
         sf = load("tools/sync_facts.py", "nvs")
         sf.dump_facts = lambda: []
+        real_con = sf.v.con  # sf.v is the cached vaultvec module: restore it or later tests inherit the stub
         sf.v.con = lambda p: sqlite3.connect(p)
         sf.DB = db
-        with self.assertRaises(SystemExit): sf.main()
+        try:
+            with self.assertRaises(SystemExit): sf.main()
+        finally:
+            sf.v.con = real_con
         self.assertEqual(sqlite3.connect(db).execute("SELECT count(*) FROM chunks").fetchone()[0], 2)
+
+    def test_sync_sweep_spares_files_the_indexer_owns(self):
+        """The mirror sweep must not delete a real page under a fact-shaped folder. SQLite LIKE is
+        case-insensitive, so 'hindsight/facts/x.md' used to match the 'HINDSIGHT/facts' prefix."""
+        vault = os.path.join(self.d, "vault")
+        for d in (os.path.join(vault, "hindsight", "facts"), os.path.join(vault, "HINDSIGHT", "facts")):
+            os.makedirs(d)
+        open(os.path.join(vault, "hindsight", "facts", "lower.md"), "w").write("# lower\n\nthe lowercase note\n")
+        open(os.path.join(vault, "HINDSIGHT", "facts", "upper.md"), "w").write("# upper\n\nthe uppercase note\n")
+        db = os.path.join(self.d, "sync.db")
+        old = {k: os.environ.get(k) for k in ("VV_HOME", "VV_DB")}
+        os.environ.update(VV_HOME=vault, VV_DB=db)
+        try:
+            eng = load("neurovault/vaultvec.py", "vv_sweep")
+            eng.index()
+        finally:
+            for k, x in old.items():
+                if x is None: os.environ.pop(k, None)
+                else: os.environ[k] = x
+        orphan = "HINDSIGHT/facts/observation/2026-01-01"  # a real mirror chunk with no factmap row
+        c = eng.con(db)
+        rid = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)",
+                        (orphan, 999, "[observation] orphan")).lastrowid
+        c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, "[observation] orphan"))
+        c.commit(); c.close()
+
+        sf = load("tools/sync_facts.py", "nvs_sweep")
+        sf.v = eng  # not the sys.modules copy an earlier model-switch test may have frozen
+        sf.dump_facts = lambda: []
+        sf.DB = db
+        sf.STATE = db + ".sync.json"
+        sf.main()
+
+        keep = {r[0] for r in sqlite3.connect(db).execute("SELECT path FROM chunks")}
+        self.assertIn("hindsight/facts/lower.md", keep)   # case-sensitive prefix: never swept
+        self.assertIn("HINDSIGHT/facts/upper.md", keep)   # same prefix, but the indexer owns the path
+        self.assertNotIn(orphan, keep)                    # a true orphan is still swept
+
+    def test_model_mismatch_refusal(self):
+        """An index built with another model/dim must be refused, not silently mis-searched."""
+        db = os.path.join(self.d, "other.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        c.execute("INSERT INTO meta VALUES('model','BAAI/bge-small-en-v1.5')")
+        c.execute("INSERT INTO meta VALUES('dim','384')")
+        c.commit(); c.close()
+        saved = {k: os.environ.get(k) for k in ("VV_DB", "VV_HOME", "VV_MODEL", "VV_DIM")}
+        os.environ.update(VV_DB=db, VV_HOME=self.d, VV_MODEL="BAAI/bge-small-en-v1.5", VV_DIM="768")
+        try:
+            m = load("neurovault/vaultvec.py", "nv_mismatch")
+            with self.assertRaises(SystemExit) as cm: m.index()
+            self.assertIn("384", str(cm.exception)); self.assertIn("768", str(cm.exception))
+            with self.assertRaises(SystemExit): m.search("welcome")  # search must refuse too, before embedding
+        finally:
+            for k, v_ in saved.items():
+                if v_ is None: os.environ.pop(k, None)
+                else: os.environ[k] = v_
+
+    def test_legacy_index_refuses_nondefault_model(self):
+        """A pre-meta index with rows must not be searched with a non-default model (unverifiable)."""
+        db = os.path.join(self.d, "legacy.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, path TEXT, n INTEGER, text TEXT)")
+        c.execute("INSERT INTO chunks(path,n,text) VALUES('a.md',0,'x')"); c.commit(); c.close()
+        saved = {k: os.environ.get(k) for k in ("VV_DB", "VV_HOME", "VV_MODEL", "VV_DIM")}
+        os.environ.update(VV_DB=db, VV_HOME=self.d,
+                          VV_MODEL="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", VV_DIM="384")
+        try:
+            m = load("neurovault/vaultvec.py", "nv_legacy")
+            with self.assertRaises(SystemExit) as cm: m.search("x")
+            self.assertIn("predates model tracking", str(cm.exception))
+        finally:
+            for k, v_ in saved.items():
+                if v_ is None: os.environ.pop(k, None)
+                else: os.environ[k] = v_
+
+    def test_model_mismatch_same_dim(self):
+        """Same dimension, different model must be refused (the model branch, not just the dim one)."""
+        db = os.path.join(self.d, "same.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        c.execute("INSERT INTO meta VALUES('model','BAAI/bge-small-en-v1.5')")
+        c.execute("INSERT INTO meta VALUES('dim','384')")
+        c.commit(); c.close()
+        saved = {k: os.environ.get(k) for k in ("VV_DB", "VV_HOME", "VV_MODEL", "VV_DIM")}
+        os.environ.update(VV_DB=db, VV_HOME=self.d,
+                          VV_MODEL="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2", VV_DIM="384")
+        try:
+            m = load("neurovault/vaultvec.py", "nv_samedim")
+            with self.assertRaises(SystemExit) as cm: m.search("welcome")
+            msg = str(cm.exception)
+            self.assertIn("bge-small", msg); self.assertIn("multilingual", msg)
+        finally:
+            for k, v_ in saved.items():
+                if v_ is None: os.environ.pop(k, None)
+                else: os.environ[k] = v_
+
+    def test_index_rebuilds_on_model_change(self):
+        """A same-dim model switch rebuilds; a pre-upgrade index is only stamped under the default model."""
+        def db_with(chunks, meta):
+            p = os.path.join(tempfile.mkdtemp(), "x.db"); c = sqlite3.connect(p)
+            if meta is not None:
+                c.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+                c.execute("INSERT INTO meta VALUES('model',?)", (meta,)); c.execute("INSERT INTO meta VALUES('dim','384')")
+            c.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, path TEXT, n INTEGER, text TEXT)")
+            for _ in range(chunks): c.execute("INSERT INTO chunks(path,n,text) VALUES('a.md',0,'x')")
+            c.commit(); c.close(); return p
+        saved = {k: os.environ.get(k) for k in ("VV_DB", "VV_HOME", "VV_MODEL", "VV_DIM")}
+        try:
+            os.environ.update(VV_HOME=self.d, VV_DIM="384",
+                              VV_MODEL="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+            m = load("neurovault/vaultvec.py", "nv_rebuild")
+            c = sqlite3.connect(db_with(1, "BAAI/bge-small-en-v1.5"))
+            self.assertTrue(m._index_action(c)[0])   # known model, same dim -> rebuild
+            c.close()
+            c = sqlite3.connect(db_with(1, None))
+            self.assertTrue(m._index_action(c)[0])   # pre-upgrade (no meta) + non-default -> rebuild
+            c.close()
+            os.environ["VV_MODEL"] = "BAAI/bge-small-en-v1.5"
+            m = load("neurovault/vaultvec.py", "nv_stamp")
+            c = sqlite3.connect(db_with(1, None))
+            self.assertEqual(m._index_action(c), (False, ""))  # pre-upgrade + default -> just stamp
+            c.close()
+        finally:
+            for k, v_ in saved.items():
+                if v_ is None: os.environ.pop(k, None)
+                else: os.environ[k] = v_
+
+
+    def test_model_switch_resyncs_facts(self):
+        """A model switch clears factmap, so the next sync re-inserts the Hindsight mirror."""
+        db = os.path.join(self.d, "facts.db")
+        model = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+        self._with_env(VV_DB=db, VV_HOME=self.d, VV_MODEL=model, VV_DIM="384")
+        v = load("neurovault/vaultvec.py", "nv_switch")
+        text = "[world] cats are nice"
+        c = v.con(db)
+        c.execute("CREATE TABLE factmap(fid TEXT PRIMARY KEY, chunk_id INTEGER, th TEXT)")
+        rid = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)", ("HINDSIGHT/facts", 0, text)).lastrowid
+        c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, text))
+        c.execute("INSERT INTO vec(rowid,embedding) VALUES(?,?)", (rid, v.vec_blob([0.0] * v.DIM)))
+        c.execute("INSERT INTO factmap VALUES('f1',?,?)", (rid, hashlib.sha1(text.encode()).hexdigest()[:16]))
+        c.commit()
+        v._clear(c)  # what index() does on a model change
+        self.assertEqual(c.execute("SELECT count(*) FROM factmap").fetchone()[0], 0)
+        c.execute("INSERT OR REPLACE INTO meta VALUES('model',?)", (model,))
+        c.execute("INSERT OR REPLACE INTO meta VALUES('dim','384')")
+        c.commit(); c.close()
+
+        sf = load("tools/sync_facts.py", "nvs_switch")
+        sf.v = v
+        sf.DB = db; sf.STATE = db + ".sync.json"
+        sf.dump_facts = lambda: [{"id": "f1", "fact_type": "world", "text": "cats are nice"}]
+
+        class Fake:
+            def embed(self, texts, **kw):
+                return ([0.0] * v.DIM for _ in texts)
+        sf.v.embedder = lambda **kw: Fake()
+        sf.main()  # must not trust a dangling factmap row as "already synced"
+        c = sqlite3.connect(db)
+        # facts carry their type and date in the path: HINDSIGHT/facts/<type>/<YYYY-MM-DD>
+        self.assertEqual(c.execute("SELECT count(*) FROM chunks WHERE path LIKE ?", (sf.PATH + "/%",)).fetchone()[0], 1)
+        self.assertEqual(c.execute("SELECT count(*) FROM factmap").fetchone()[0], 1)
+
+    def test_rebuild_still_guards_against_wrong_vault(self):
+        """A model-switch rebuild must refuse a wrong vault too (the mass-delete guard cannot be dodged)."""
+        db = os.path.join(self.d, "mass.db")
+        vault = tempfile.mkdtemp()
+        for n in ("een.md", "twee.md"):
+            with open(os.path.join(vault, n), "w", encoding="utf-8") as fh: fh.write("# note\n")
+        self._with_env(VV_DB=db, VV_HOME=vault, VV_DIM="384",
+                       VV_MODEL="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+        m = load("neurovault/vaultvec.py", "nv_mass")
+        c = m.con(db)
+        c.execute("INSERT OR REPLACE INTO meta VALUES('model','BAAI/bge-small-en-v1.5')")
+        c.execute("INSERT OR REPLACE INTO meta VALUES('dim','384')")
+        for i in range(30):
+            c.execute("INSERT INTO files VALUES(?,?)", (f"n{i}.md", "x"))
+        c.execute("INSERT INTO chunks(path,n,text) VALUES('n0.md',0,'x')")
+        c.commit(); c.close()
+        with self.assertRaises(SystemExit) as cm: m.index()
+        self.assertIn("refusing to drop", str(cm.exception))
+        self.assertEqual(sqlite3.connect(db).execute("SELECT count(*) FROM files").fetchone()[0], 30)
+
+    def test_identity_rechecked_after_another_process_commits(self):
+        """A warm daemon must re-check when the CLI rebuilds the index underneath it."""
+        db = os.path.join(self.d, "warm.db")
+        self._with_env(VV_DB=db, VV_HOME=self.d, VV_MODEL="BAAI/bge-small-en-v1.5", VV_DIM="384")
+        m = load("neurovault/vaultvec.py", "nv_warm")
+        c = m.con(db)
+        c.execute("INSERT OR REPLACE INTO meta VALUES('model','BAAI/bge-small-en-v1.5')")
+        c.execute("INSERT OR REPLACE INTO meta VALUES('dim','384')")
+        c.commit()
+        m.check_identity(c)  # cached for this data_version
+        other = sqlite3.connect(db)  # what `neurovault index` does under a warm daemon
+        other.execute("UPDATE meta SET value=? WHERE key='model'",
+                      ("sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",))
+        other.commit(); other.close()
+        with self.assertRaises(SystemExit) as cm: m.check_identity(c)
+        self.assertIn("multilingual", str(cm.exception))
+        c.close()
 
 
 if __name__ == "__main__":
