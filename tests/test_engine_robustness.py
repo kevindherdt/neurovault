@@ -305,6 +305,49 @@ class Daemon(unittest.TestCase):
         self.assertIn("queued", reply)
         self.assertIn("### ", reply)
 
+    def test_sigterm_to_non_main_thread_stops_daemon(self):
+        e = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "VIRTUAL_ENV")}
+        e.update(VV_MODE="fts", VV_HOME=str(self.vault), VV_DB=str(self.db), VV_SOCK=str(self.sock))
+        child = f"""
+import os, signal, socket, sys, threading, time
+sys.path.insert(0, {str(ROOT / "neurovault")!r})
+import vaultvec
+sock = os.environ["VV_SOCK"]
+ready = threading.Event()
+stop = threading.Event()
+ident = []
+def helper():
+    ident.append(threading.get_ident())
+    ready.set()
+    stop.wait()
+threading.Thread(target=helper, daemon=True).start()
+ready.wait(5)
+def killer():
+    end = time.time() + 5
+    while time.time() < end:
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(0.2)
+            s.connect(sock)
+            s.close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    time.sleep(0.5)
+    signal.pthread_kill(ident[0], signal.SIGTERM)
+threading.Thread(target=killer, daemon=True).start()
+vaultvec._serve()
+"""
+        t0 = time.time()
+        try:
+            r = subprocess.run([PY, "-c", child], env=e, capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"daemon hung after SIGTERM to helper thread: {exc.stdout!r} {exc.stderr!r}")
+        elapsed = time.time() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(elapsed, 5, f"daemon took {elapsed:.1f}s to stop after SIGTERM")
+        self.assertFalse(self.sock.exists(), "clean SIGTERM stop must remove the socket")
+
     def test_health_over_the_socket(self):
         self.start()
         h = json.loads(ask(self.sock, {"op": "health"}))

@@ -809,6 +809,7 @@ def _serve():
                              f"(stop it first, or point VV_SOCK elsewhere)")
         os.unlink(sock)  # stale socket left by a crash: nobody answers, safe to replace
     srv = socket.socket(socket.AF_UNIX); srv.bind(sock); os.chmod(sock, mode); srv.listen(64)
+    srv.settimeout(0.5)  # finite accept: idle ticks let the main thread run pending signal handlers
     ino = os.stat(sock).st_ino
 
     def bye(*_):
@@ -845,6 +846,8 @@ def _serve():
     while True:
         try:
             cn, _ = srv.accept()
+        except socket.timeout:  # idle tick: return to bytecode so pending signals run
+            continue
         except OSError:  # EINTR
             continue
         jobs.put((time.monotonic(), cn))  # the wait from here to a worker is reported in the reply
