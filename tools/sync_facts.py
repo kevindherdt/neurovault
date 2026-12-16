@@ -4,10 +4,11 @@ Incremental: tracks fact-id -> chunk-rowid in a side table `factmap`.
 Only new/changed facts are embedded. Deletions in the bank are removed here.
 Writes a state JSON next to the DB (health signal: timestamp + counts).
 
-Env: VV_FACT_DB (target index; default VV_DB, then ~/.neurovault/index.db), HS_API_URL, HS_BANK.
+Env: VV_FACT_DB (target index; default VV_DB, then ~/.neurovault/index.db), VV_FACT_BATCH
+(facts per embed call, default 32), HS_API_URL, HS_BANK.
 Run: python tools/sync_facts.py
 """
-import hashlib, json, os, re, sqlite3, sys, time, urllib.request
+import hashlib, json, os, pathlib, re, sqlite3, sys, time, urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "neurovault"))
 import vaultvec as v
@@ -41,7 +42,10 @@ def dump_facts():
                  if not it.get("invalidated_at") and it.get("state", "valid") == "valid"]
         facts.extend(items)
         offset += len(raw)
-        if not raw or offset >= page.get("total", 0):
+        if not raw or len(raw) < PAGE:
+            return facts
+        total = page.get("total")
+        if isinstance(total, (int, float)) and total > 0 and offset >= total:
             return facts
 
 
@@ -60,7 +64,10 @@ def delete_chunk(c, rid):
 def main():
     t0 = time.time()
     facts = dump_facts()
-    c = v.con(DB)
+    db_path = os.path.expanduser(DB)
+    pathlib.Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    lock = v.writer_lock(db_path, blocking=True)  # wait for an in-flight index run; never write concurrently
+    c = v.con(db_path)
     v.check_identity(c)  # never write default-model vectors into an index built with another model
     c.execute("CREATE TABLE IF NOT EXISTS factmap(fid TEXT PRIMARY KEY, chunk_id INTEGER, th TEXT)")
     c.commit()
@@ -92,6 +99,7 @@ def main():
     emb = None
     mx = c.execute("SELECT COALESCE(max(n),-1) FROM chunks WHERE path GLOB ?", (PGLOB,)).fetchone()[0] + 1
     cur_paths = {cid: p for cid, p in c.execute("SELECT id, path FROM chunks WHERE path GLOB ?", (PGLOB,))}
+    batch_size = max(1, int(os.environ.get("VV_FACT_BATCH", "32")))
 
     def embedder():
         nonlocal emb
@@ -99,33 +107,39 @@ def main():
             emb = v.embedder()
         return emb
 
-    def upsert(fid, path, text, kind):
+    def upsert_batch(items):
+        """items: (fid, path, text, kind, old_rowid-or-None). One embed call per batch, then write."""
         nonlocal mx
-        vecs = list(embedder().embed([text]))
-        cur = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)", (path, mx, text))
-        mx += 1
-        rid = cur.lastrowid
-        c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, text))
-        c.execute("INSERT INTO vec(rowid,embedding) VALUES(?,?)", (rid, v.vec_blob(vecs[0])))
-        c.execute("INSERT OR REPLACE INTO factmap(fid, chunk_id, th) VALUES(?,?,?)", (fid, rid, th(text)))
-        stats[kind] += 1
+        vecs = list(embedder().embed([text for _, _, text, _, _ in items]))
+        if len(vecs) != len(items):
+            raise SystemExit(f"embedder returned {len(vecs)} vectors for {len(items)} facts")
+        for (fid, path, text, kind, old), vec in zip(items, vecs):
+            if old is not None: delete_chunk(c, old)
+            rid = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)", (path, mx, text)).lastrowid
+            mx += 1
+            c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, text))
+            c.execute("INSERT INTO vec(rowid,embedding) VALUES(?,?)", (rid, v.vec_blob(vec)))
+            c.execute("INSERT OR REPLACE INTO factmap(fid, chunk_id, th) VALUES(?,?,?)", (fid, rid, th(text)))
+            stats[kind] += 1
+        c.commit()
 
     seen = set()
+    pending = []
     for f in facts:
         fid = f["id"]
         seen.add(fid)
         path, text = fact_path(f), f"[{f['fact_type']}] {f['text']}"
         cur = have.get(fid)
         if cur is None:
-            upsert(fid, path, text, "inserted")
+            pending.append((fid, path, text, "inserted", None))
         elif cur[1] != th(text):
-            delete_chunk(c, cur[0])
-            upsert(fid, path, text, "updated")
+            pending.append((fid, path, text, "updated", cur[0]))
         elif cur_paths.get(cur[0]) != path:  # same text, richer citation path: no re-embedding
             c.execute("UPDATE chunks SET path=? WHERE id=?", (path, cur[0]))
             stats["repathed"] += 1
-        if stats["inserted"] + stats["updated"] and (stats["inserted"] + stats["updated"]) % 64 == 0:
-            c.commit()
+        if len(pending) >= batch_size:
+            upsert_batch(pending); pending = []
+    if pending: upsert_batch(pending)
     c.commit()
 
     for fid, (cid, _h) in have.items():
@@ -149,9 +163,10 @@ def main():
     stats["db_total_chunks"] = c.execute("SELECT count(*) FROM chunks").fetchone()[0]
     stats["seconds"] = round(time.time() - t0, 1)
     stats["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    with open(STATE, "w") as fh:
+    with open(os.path.expanduser(STATE), "w") as fh:
         json.dump(stats, fh, indent=1)
     print(json.dumps(stats), flush=True)
+    lock.close()  # release the writer lock before the process ends
 
 
 if __name__ == "__main__":

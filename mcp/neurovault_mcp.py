@@ -8,7 +8,7 @@ NEUROVAULT_TIMEOUT (seconds, default 10). No LLM, no network.
 Doors are honest: the word-only fallback is used and labelled only when the daemon is
 unreachable; daemon errors (ERR replies, timeouts) come back as tool errors.
 """
-import errno, json, os, re, socket, sqlite3, sys, time
+import errno, json, os, pathlib, re, socket, sqlite3, sys, time
 
 SOCK = os.environ.get("NEUROVAULT_SOCK", "")
 DB = os.environ.get("NEUROVAULT_DB", "")
@@ -16,10 +16,25 @@ COLLECTIONS = dict(x.split("=", 1) for x in os.environ.get("NEUROVAULT_COLLECTIO
 COLL = os.environ.get("NEUROVAULT_COLLECTION") or next(iter(COLLECTIONS), "main")
 ROOTS = [os.path.realpath(os.path.expanduser(p.strip()))
          for p in (os.environ.get("NEUROVAULT_ROOTS") or os.environ.get("NEUROVAULT_VAULT") or "").split(",") if p.strip()]
-TIMEOUT = float(os.environ.get("NEUROVAULT_TIMEOUT") or 10)
+def _env_float(name, default):
+    try:
+        value = float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+TIMEOUT = _env_float("NEUROVAULT_TIMEOUT", 10)
 RERANKER = os.environ.get("NEUROVAULT_RERANKER", "")
 MODEL = os.environ.get("NEUROVAULT_MODEL", "BAAI/bge-small-en-v1.5")
-DIM = int(os.environ.get("NEUROVAULT_DIM") or 384)
+DIM = _env_int("NEUROVAULT_DIM", 384)
 PROTO = "2024-11-05"
 MAX_CHARS = 4000
 
@@ -35,8 +50,10 @@ class DaemonError(Exception):
 def collection_db(coll):
     """Collection -> index path, or None when this deployment has no such index."""
     if COLLECTIONS:
-        return COLLECTIONS.get(coll)
-    return DB if coll in ("main", "") else None
+        db = COLLECTIONS.get(coll)
+    else:
+        db = DB if coll in ("main", "") else None
+    return os.path.expanduser(db) if db else db
 
 
 def _request(payload, timeout=None):
@@ -81,7 +98,7 @@ def fts_search(q, k, chars=500, coll=None):
         raise RuntimeError(f"unknown collection {coll or COLL!r}; configured: {', '.join(COLLECTIONS) or 'main'} "
                            "(set NEUROVAULT_COLLECTIONS)")
     match = " OR ".join(f'"{t}"' for t in terms)
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    con = sqlite3.connect(pathlib.Path(db).expanduser().absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         rows = con.execute(
             "SELECT c.path, substr(c.text,1,?) FROM fts f JOIN chunks c ON c.id=f.rowid "
@@ -125,13 +142,14 @@ def local_health(coll):
     db = collection_db(coll)
     if not db:
         return None
+    db = os.path.expanduser(db)
     h = {"collection": coll, "collections": list(COLLECTIONS) or ["main"], "db": db,
          "model": MODEL, "dim": DIM, "weights": None,
          "rerank": {"on": bool(RERANKER), "model": RERANKER or None}, "daemon": False}
     if not os.path.exists(db):
         h["error"] = "index file does not exist"
         return h
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+    con = sqlite3.connect(pathlib.Path(db).expanduser().absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         try:
             h["files"] = con.execute("SELECT count(*) FROM files").fetchone()[0]
@@ -190,7 +208,7 @@ def do_read(args):
         if not os.path.isfile(real):
             continue
         with open(real, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
+            text = f.read(max_chars + 1)  # never load a multi-MB note just to truncate it
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n...[truncated at {max_chars} chars; raise max_chars for more]"
         return text, False
@@ -267,6 +285,8 @@ def tool_result(text, is_error):
 
 def handle(msg):
     method, params = msg.get("method", ""), msg.get("params") or {}
+    if not isinstance(params, dict):
+        params = {}
     if method == "initialize":
         return {"protocolVersion": params.get("protocolVersion") or PROTO, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "neurovault", "version": "0.2.0"}, "instructions": INSTRUCTIONS}

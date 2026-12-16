@@ -79,6 +79,15 @@ class Doors(unittest.TestCase):
         self.assertIn("error", m.handle_search({"query": "x"}))  # not configured
         self.assertIn("required", m.handle_search({}))
 
+    def test_plugin_reads_keyed_get_config(self):
+        """ctx.get_config(key) API (Hermes >= current) must be readable, not only the no-arg dict form."""
+        m = load("plugin/neurovault/__init__.py", "nvp_keyed")
+        d = self.daemon(echo=True)
+        values = {"socket": d.path, "db": self.db}
+        m._state["get"] = lambda key, default=None: values.get(key, default)
+        m.handle_search({"query": "port"})
+        self.assertEqual(d.seen[0]["q"], "port")
+
     def test_plugin_degraded_only_when_unreachable(self):
         m = load("plugin/neurovault/__init__.py", "nvp2")
         m._state["get"] = lambda: {"socket": os.path.join(self.d, "nope.sock"), "db": self.db}
@@ -105,6 +114,103 @@ class Doors(unittest.TestCase):
         self.assertIs(d.seen[1]["rerank"], True)
         self.assertEqual(d.seen[1]["chars"], 4000)
         self.assertIn("error", json.loads(m.handle_search({"query": "x", "depth": "slow"})))
+
+    def test_plugin_zero_config_unix_socket(self):
+        """A zero-config install must discover the installer's unix socket (is_file() is False for sockets)."""
+        m = load("plugin/neurovault/__init__.py", "nvp_zero")
+        home = tempfile.mkdtemp()
+        sock_dir = os.path.join(home, ".neurovault"); os.makedirs(sock_dir)
+        sock_path = os.path.join(sock_dir, "index.db.sock")
+        srv = socket.socket(socket.AF_UNIX); srv.bind(sock_path)
+        self.addCleanup(srv.close)
+        saved = {k: os.environ.get(k) for k in
+                 ("HOME", "NEUROVAULT_SOCK", "VV_SOCK", "NEUROVAULT_DB", "VV_DB")}
+        os.environ["HOME"] = home
+        for k in ("NEUROVAULT_SOCK", "VV_SOCK", "NEUROVAULT_DB", "VV_DB"):
+            os.environ.pop(k, None)
+        try:
+            m._state["get"] = lambda *a, **kw: None  # no explicit config; keyed calls return None
+            self.assertEqual(m._cfg()["socket"], sock_path)
+        finally:
+            for k, v in saved.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+
+    def test_plugin_non_dict_json_args(self):
+        """JSON that decodes to a non-dict (e.g. '[1]') is treated as the query, not AttributeError."""
+        m = load("plugin/neurovault/__init__.py", "nvp_json")
+        d = self.daemon(echo=True)
+        m._state["get"] = lambda: {"socket": d.path, "db": self.db}
+        out = m.handle_search("[1]")
+        self.assertIsInstance(out, str)
+        self.assertEqual(d.seen[0]["q"], "[1]")
+
+    def test_plugin_degraded_respects_collection(self):
+        """Fallback must not answer an unknown collection from the main DB."""
+        m = load("plugin/neurovault/__init__.py", "nvp_coll")
+        saved = {k: os.environ.get(k) for k in ("NEUROVAULT_COLLECTIONS", "VV_COLLECTIONS")}
+        os.environ.pop("NEUROVAULT_COLLECTIONS", None); os.environ.pop("VV_COLLECTIONS", None)
+        try:
+            m._state["get"] = lambda: {"socket": os.path.join(self.d, "nope.sock"), "db": self.db}
+            for args in ({"query": "Home Assistant port"},
+                         {"query": "Home Assistant port", "collection": "main"}):
+                out = m.handle_search(args)
+                self.assertTrue(out.startswith("degraded: word-only (daemon unreachable"), out)
+                self.assertIn("a.md", out)
+            out = m.handle_search({"query": "Home Assistant port", "collection": "other"})
+            err = json.loads(out)
+            self.assertIn("other", err["error"])
+            self.assertNotIn("a.md", out)
+        finally:
+            for k, v in saved.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+
+    def test_plugin_degraded_collection_mapping(self):
+        other = os.path.join(self.d, "other.db")
+        c = sqlite3.connect(other)
+        c.execute("CREATE TABLE chunks(id INTEGER PRIMARY KEY, path TEXT, n INTEGER, text TEXT)")
+        c.execute("CREATE VIRTUAL TABLE fts USING fts5(text, content='chunks', content_rowid='id', tokenize='porter unicode61')")
+        c.execute("INSERT INTO chunks VALUES(1,'other.md',0,'other-only zebra')")
+        c.execute("INSERT INTO fts(rowid,text) VALUES(1,'other-only zebra')")
+        c.commit(); c.close()
+        m = load("plugin/neurovault/__init__.py", "nvp_coll_map")
+        saved = {k: os.environ.get(k) for k in ("NEUROVAULT_COLLECTIONS", "VV_COLLECTIONS")}
+        os.environ["NEUROVAULT_COLLECTIONS"] = f"main={self.db},other={other}"
+        os.environ.pop("VV_COLLECTIONS", None)
+        try:
+            m._state["get"] = lambda: {"socket": os.path.join(self.d, "nope.sock"), "db": self.db}
+            out = m.handle_search({"query": "other-only", "collection": "other"})
+            self.assertTrue(out.startswith("degraded: word-only (daemon unreachable"), out)
+            self.assertIn("other-only", out)
+            self.assertNotIn("a.md", out)
+        finally:
+            for k, v in saved.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+
+    def test_plugin_not_configured(self):
+        """No socket and no db must reach the not-configured error, not an unknown-collection one."""
+        home = tempfile.mkdtemp()
+        keys = ("HOME", "NEUROVAULT_SOCK", "VV_SOCK", "NEUROVAULT_DB", "VV_DB",
+                "NEUROVAULT_COLLECTIONS", "VV_COLLECTIONS")
+        saved = {k: os.environ.get(k) for k in keys}
+        os.environ["HOME"] = home
+        for k in keys[1:]:
+            os.environ.pop(k, None)
+        try:
+            m = load("plugin/neurovault/__init__.py", "nvp_notcfg")
+            self.assertEqual(m._collection_db({}, ""), "")
+            self.assertEqual(m._collection_db({}, "main"), "")
+            self.assertEqual(m._collection_db({"collection": "main"}, "main"), "")
+            with self.assertRaises(ValueError):
+                m._collection_db({}, "other")
+            err = json.loads(m.handle_search({"query": "x"}))
+            self.assertIn("not configured", err["error"])
+        finally:
+            for k, v in saved.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
 
     # ---------- MCP ----------
 
@@ -217,6 +323,63 @@ class Doors(unittest.TestCase):
         self.assertIn("mcp_servers", v.mcp_config("hermes"))
         with self.assertRaises(ValueError): v.mcp_config("cursor")
 
+    def test_mcp_db_path_expansion(self):
+        """'~' in NEUROVAULT_DB / COLLECTIONS must expand for collection_db and local_health."""
+        home = tempfile.mkdtemp()
+        make_db(os.path.join(home, "x.db"))
+        expanded = os.path.join(home, "x.db")
+        saved = {k: os.environ.get(k) for k in ("HOME", "NEUROVAULT_DB", "NEUROVAULT_COLLECTIONS")}
+        os.environ["HOME"] = home
+        os.environ["NEUROVAULT_DB"] = "~/x.db"
+        os.environ.pop("NEUROVAULT_COLLECTIONS", None)
+        try:
+            m = load("mcp/neurovault_mcp.py", "nvm_expand_env")
+            m.SOCK = ""; m.COLLECTIONS = {}
+            self.assertEqual(m.collection_db("main"), expanded)
+            h = m.local_health("main")
+            self.assertNotIn("index file does not exist", h.get("error", ""))
+            self.assertEqual(h["db"], expanded)
+
+            m.DB = "~/x.db"
+            self.assertEqual(m.collection_db("main"), expanded)
+            h = m.local_health("main")
+            self.assertNotIn("index file does not exist", h.get("error", ""))
+            self.assertEqual(h["db"], expanded)
+
+            m.COLLECTIONS = {"main": "~/x.db"}
+            self.assertEqual(m.collection_db("main"), expanded)
+            h = m.local_health("main")
+            self.assertNotIn("index file does not exist", h.get("error", ""))
+            self.assertEqual(h["db"], expanded)
+        finally:
+            for k, v in saved.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+
+    def test_mcp_bad_env_values_do_not_raise(self):
+        saved = {k: os.environ.get(k) for k in ("NEUROVAULT_TIMEOUT", "NEUROVAULT_DIM")}
+        os.environ["NEUROVAULT_TIMEOUT"] = "abc"
+        os.environ["NEUROVAULT_DIM"] = "xyz"
+        try:
+            m = load("mcp/neurovault_mcp.py", "nvm_badenv")
+            self.assertEqual(m.TIMEOUT, 10.0)
+            self.assertEqual(m.DIM, 384)
+            os.environ["NEUROVAULT_TIMEOUT"] = "-5"
+            m = load("mcp/neurovault_mcp.py", "nvm_badenv2")
+            self.assertEqual(m.TIMEOUT, 10.0)
+        finally:
+            for k, v in saved.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+
+    def test_mcp_handle_non_dict_params(self):
+        m = load("mcp/neurovault_mcp.py", "nvm_params")
+        out = m.handle({"method": "initialize", "id": 1, "params": [1]})
+        self.assertEqual(out["serverInfo"]["name"], "neurovault")
+        out = m.handle({"method": "tools/call", "id": 2, "params": [1]})
+        self.assertIsInstance(out, dict)
+        self.assertTrue(out["isError"])
+
     def test_unknown_collection_is_an_error(self):
         m = load("mcp/neurovault_mcp.py", "nvm_coll")
         m.SOCK = ""; m.DB = self.db; m.COLLECTIONS = {}
@@ -290,6 +453,68 @@ class Doors(unittest.TestCase):
         self.assertIn("hindsight/facts/lower.md", keep)   # case-sensitive prefix: never swept
         self.assertIn("HINDSIGHT/facts/upper.md", keep)   # same prefix, but the indexer owns the path
         self.assertNotIn(orphan, keep)                    # a true orphan is still swept
+
+    def test_sync_dump_facts_pages_without_total(self):
+        """A missing 'total' must not stop paging after the first full page."""
+        sf = load("tools/sync_facts.py", "nvs_page")
+        old_page = sf.PAGE
+        sf.PAGE = 2
+
+        def fact(i):
+            return {"id": f"f{i}", "fact_type": "world", "text": f"fact {i}", "state": "valid"}
+
+        class Resp:
+            def __init__(self, payload): self.payload = payload
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps(self.payload).encode()
+
+        def run(pages):
+            calls = []
+            old_open = sf.urllib.request.urlopen
+
+            def fake(url, timeout=120, **kw):
+                calls.append(url)
+                i = len(calls) - 1
+                if i >= len(pages):
+                    raise AssertionError("paged past the end")
+                return Resp(pages[i])
+
+            sf.urllib.request.urlopen = fake
+            try:
+                return sf.dump_facts(), calls
+            finally:
+                sf.urllib.request.urlopen = old_open
+
+        try:
+            facts, calls = run([{"items": [fact(1), fact(2)]},
+                                {"items": [fact(3)]}])
+            self.assertEqual([f["id"] for f in facts], ["f1", "f2", "f3"])
+            self.assertEqual(len(calls), 2)
+            facts, calls = run([{"total": 3, "items": [fact(1), fact(2)]},
+                                {"total": 3, "items": [fact(3)]}])
+            self.assertEqual([f["id"] for f in facts], ["f1", "f2", "f3"])
+            self.assertEqual(len(calls), 2)
+            facts, calls = run([{"total": 2, "items": [fact(1), fact(2)]}])
+            self.assertEqual([f["id"] for f in facts], ["f1", "f2"])
+            self.assertEqual(len(calls), 1)
+        finally:
+            sf.PAGE = old_page
+
+    def test_sync_creates_fresh_db_parent(self):
+        """A fresh nested VV_FACT_DB must have its parent created before the writer lock."""
+        base = tempfile.mkdtemp()
+        db = os.path.join(base, "new", "sub", "index.db")
+        self._with_env(VV_DB=db, VV_HOME=self.d,
+                       VV_MODEL="BAAI/bge-small-en-v1.5", VV_DIM="384")
+        v = load("neurovault/vaultvec.py", "nv_fresh_sync")
+        sf = load("tools/sync_facts.py", "nvs_fresh")
+        sf.v = v
+        sf.DB = db; sf.STATE = db + ".sync.json"
+        sf.dump_facts = lambda: []
+        sf.main()
+        self.assertTrue(os.path.exists(db))
+        self.assertTrue(os.path.exists(sf.STATE))
 
     def test_model_mismatch_refusal(self):
         """An index built with another model/dim must be refused, not silently mis-searched."""
@@ -417,6 +642,31 @@ class Doors(unittest.TestCase):
         self.assertEqual(c.execute("SELECT count(*) FROM chunks WHERE path LIKE ?", (sf.PATH + "/%",)).fetchone()[0], 1)
         self.assertEqual(c.execute("SELECT count(*) FROM factmap").fetchone()[0], 1)
 
+    def test_sync_embeds_facts_in_batches(self):
+        """The hourly mirror must not pay one embed call per fact; batch them and keep the same rows."""
+        db = os.path.join(self.d, "batch.db")
+        self._with_env(VV_DB=db, VV_HOME=self.d, VV_DIM="384")
+        v = load("neurovault/vaultvec.py", "nv_batch")
+        sf = load("tools/sync_facts.py", "nvs_batch")
+        sf.v = v; sf.DB = db; sf.STATE = db + ".sync.json"
+        sf.dump_facts = lambda: [{"id": f"f{i}", "fact_type": "world", "text": f"fact number {i}"}
+                                 for i in range(70)]
+        calls = []
+
+        class Fake:
+            def embed(self, texts, **kw):
+                batch = list(texts); calls.append(len(batch))
+                return ([0.0] * v.DIM for _ in batch)
+
+        sf.v.embedder = lambda **kw: Fake()
+        os.environ["VV_FACT_BATCH"] = "32"
+        try: sf.main()
+        finally: os.environ.pop("VV_FACT_BATCH", None)
+        self.assertEqual(calls, [32, 32, 6])
+        c = sqlite3.connect(db)
+        self.assertEqual(c.execute("SELECT count(*) FROM chunks WHERE path LIKE ?", (sf.PATH + "/%",)).fetchone()[0], 70)
+        self.assertEqual(c.execute("SELECT count(*) FROM factmap").fetchone()[0], 70)
+
     def test_rebuild_still_guards_against_wrong_vault(self):
         """A model-switch rebuild must refuse a wrong vault too (the mass-delete guard cannot be dodged)."""
         db = os.path.join(self.d, "mass.db")
@@ -453,6 +703,27 @@ class Doors(unittest.TestCase):
         other.commit(); other.close()
         with self.assertRaises(SystemExit) as cm: m.check_identity(c)
         self.assertIn("multilingual", str(cm.exception))
+        c.close()
+
+    def test_replaced_index_file_is_detected(self):
+        """`rm index.db && neurovault index` under a warm daemon must not serve the old inode."""
+        db = os.path.join(self.d, "replaced.db")
+        self._with_env(VV_DB=db, VV_HOME=self.d, VV_MODEL="BAAI/bge-small-en-v1.5", VV_DIM="384")
+        m = load("neurovault/vaultvec.py", "nv_replaced")
+        c = m.con(db)
+        c.execute("INSERT OR REPLACE INTO meta VALUES('model','BAAI/bge-small-en-v1.5')")
+        c.execute("INSERT OR REPLACE INTO meta VALUES('dim','384')")
+        c.commit()
+        m.check_identity(c)  # records the inode this connection is reading
+        for suffix in ("", "-wal", "-shm"):
+            try: os.unlink(db + suffix)
+            except FileNotFoundError: pass
+        fresh = sqlite3.connect(db)
+        fresh.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        fresh.execute("INSERT INTO meta VALUES('model','BAAI/bge-small-en-v1.5')")
+        fresh.commit(); fresh.close()
+        with self.assertRaises(SystemExit) as cm: m.check_identity(c)
+        self.assertIn("replaced", str(cm.exception))
         c.close()
 
 

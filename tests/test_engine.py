@@ -66,6 +66,23 @@ class ChunkingTests(unittest.TestCase):
         parts = self.v.chunk_md(text, "Home")
         self.assertEqual(parts, ["Home › Gateway\nPort 8124.", "Home › Gateway › Storage\nDS923 keeps the files."])
 
+    def test_overlap_at_or_above_chunk_refuses_instead_of_hanging(self):
+        with vv_env(VV_HOME=os.path.join(self.tmp, "v2"), VV_DB=os.path.join(self.tmp, "i2.db"),
+                    VV_CHUNK=100, VV_OVERLAP=200):
+            with self.assertRaises(SystemExit) as e:
+                load_engine("vv_bad")
+            self.assertIn("VV_OVERLAP", str(e.exception))
+
+    def test_small_chunks_with_large_overlap_terminate(self):
+        with vv_env(VV_HOME=os.path.join(self.tmp, "v3"), VV_DB=os.path.join(self.tmp, "i3.db"),
+                    VV_CHUNK=120, VV_OVERLAP=100):
+            v = load_engine("vv_small")
+            parts = v.chunk("abc " * 800)
+            self.assertGreater(len(parts), 1)
+            self.assertTrue(all(len(p) <= 120 for p in parts))
+            md = v.chunk_md("# " + "A" * 500 + "\n" + "b" * 3000, "T")
+            self.assertLess(len(md), 200)  # a 1-char step would explode this
+
 
 class RankingTests(unittest.TestCase):
     def setUp(self):
@@ -93,6 +110,11 @@ class RankingTests(unittest.TestCase):
         finally:
             del os.environ["VV_FIELD"]
 
+    def test_title_boost_does_not_match_inside_a_word(self):
+        v, _ = self._db([("Misc/Reports.md", "the api port is 8124"),
+                         ("Misc/Port.md", "the api port is 8124")])
+        self.assertEqual(v.search("api port", 2)[0][1], "Misc/Port.md")  # 'port' must not boost Reports.md
+
     def test_supersede_demotes_a_log_quoting_the_old_value(self):
         page = "# Home Assistant\nIt listens on port 8124.\n\n## Changed\n- 2026-03-02: `port 8123` → `port 8124` after the move.\n"
         log = "Home Assistant is up on port 8123, port 8123, port 8123.\n"
@@ -100,6 +122,14 @@ class RankingTests(unittest.TestCase):
         self.assertEqual(v.superseded(c), [("port 8123", "port 8124")])
         hits = v.search("home assistant port", 2)
         self.assertEqual(hits[0][1], "Life/Home Assistant.md")  # the log chunk ranks first without the demotion
+
+    def test_alts_must_be_a_list_of_strings(self):
+        with vv_env(**self.env):
+            v = load_engine("vv_alts")
+            with self.assertRaises(ValueError):
+                v.request({"q": "x", "alts": "abc"})
+            with self.assertRaises(ValueError):
+                v.request({"q": "x", "alts": [1]})
 
 
 class IndexSafetyTests(unittest.TestCase):
@@ -120,6 +150,21 @@ class IndexSafetyTests(unittest.TestCase):
             os.environ["VV_FORCE"] = "1"
             v.index()  # explicit override still lets an intentionally empty vault be indexed
             self.assertEqual(c.execute("SELECT count(*) FROM files").fetchone()[0], 0)
+
+    def test_small_vault_emptied_is_refused_without_force(self):
+        tmp = tempfile.mkdtemp()
+        empty, db = os.path.join(tmp, "empty"), os.path.join(tmp, "i.db")
+        os.makedirs(empty)
+        with vv_env(VV_HOME=empty, VV_DB=db):
+            v = load_engine("vv_small_guard")
+            c = v.con()
+            for i in range(3):
+                c.execute("INSERT INTO files VALUES(?,?)", (f"Notes/{i}.md", "sig"))
+            c.commit()
+            with self.assertRaises(SystemExit) as e:
+                v.index()
+            self.assertIn("is empty", str(e.exception))
+            self.assertEqual(c.execute("SELECT count(*) FROM files").fetchone()[0], 3)
 
 
 class DaemonProtocolTests(unittest.TestCase):

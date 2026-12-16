@@ -12,7 +12,7 @@ _ONE = os.environ.get("VV_VAULT")
 if _MULTI: VAULTS = {k: pathlib.Path(v).expanduser() for k, v in (x.split("=", 1) for x in _MULTI.split(",") if "=" in x)}
 elif _ONE: VAULTS = {"": pathlib.Path(_ONE).expanduser()}
 else: VAULTS = {"": HOME}
-DB = os.environ.get("VV_DB", str(HOME / ".neurovault" / "index.db"))  # local disk, never a synced/network folder
+DB = os.path.expanduser(os.environ.get("VV_DB", str(HOME / ".neurovault" / "index.db")))  # local disk, never a synced/network folder
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"  # shipped default; also what pre-meta-tracking indexes were built with
 MODEL = os.environ.get("VV_MODEL", DEFAULT_MODEL)  # A/B: VV_MODEL=hindsight-ai/hs-embed-1 + VV_DB=<scratch db>
 
@@ -26,7 +26,11 @@ def embedder(**kw):
     return TextEmbedding(MODEL, **kw)
 DIM = int(os.environ.get("VV_DIM", "384"))
 CHUNK, OVERLAP = int(os.environ.get("VV_CHUNK", "1000")), int(os.environ.get("VV_OVERLAP", "200"))
+if not (0 < OVERLAP < CHUNK):
+    # a non-positive step makes chunk() loop forever and chunk_md emit one chunk per character
+    raise SystemExit(f"VV_CHUNK={CHUNK} must be > VV_OVERLAP={OVERLAP} > 0")
 _EMB = None
+_EMB_LOCK = threading.Lock()
 WEIGHT_HS = float(os.environ.get("VV_WEIGHT_HS", "0.6"))  # 0 = leave the Hindsight export out
 WEIGHT_SESS = float(os.environ.get("VV_WEIGHT_SESS", "0.85"))
 WEIGHT_FACTS = float(os.environ.get("VV_WEIGHT_FACTS", "1.0"))  # Hindsight mirror chunks (path HINDSIGHT/facts)
@@ -35,6 +39,7 @@ HALF_LIFE = float(os.environ.get("VV_HALF_LIFE", "0"))
 RERANK_MODEL = os.environ.get("VV_RERANKER", "")  # e.g. jinaai/jina-reranker-v1-turbo-en
 RERANK_N = int(os.environ.get("VV_RERANK_N", "10"))
 _RERANKER = None
+_RERANK_LOCK = threading.Lock()
 FLOOR = float(os.environ.get("VV_FLOOR", "0.5"))
 WORKERS = max(1, int(os.environ.get("VV_WORKERS", "4")))  # daemon search threads (per-thread DB connections)
 QUEUE_NOTICE_MS = float(os.environ.get("VV_QUEUE_NOTICE_MS", "25"))  # report a request that sat in the queue this long
@@ -97,8 +102,8 @@ def thread_cons():
 
 
 def _uri(path):
-    """absolute file: URI so mode=ro works from any cwd"""
-    return pathlib.Path(path).expanduser().absolute().as_posix()
+    """Absolute file URI (percent-encoded) so mode=ro works from any cwd and path."""
+    return pathlib.Path(path).expanduser().absolute().as_uri()
 
 
 def coll_db(name):
@@ -109,10 +114,10 @@ def coll_db(name):
     if m:
         if name not in m:
             raise ValueError(f"unknown collection {name!r}; configured: {', '.join(sorted(m))}")
-        return m[name]
+        return os.path.expanduser(m[name])
     if name not in ("main", ""):
         raise ValueError(f"unknown collection {name!r}; no VV_COLLECTIONS configured (only 'main')")
-    return DB
+    return os.path.expanduser(DB)
 
 
 def collection_names():
@@ -130,29 +135,32 @@ def health(coll=None, daemon=True):
     coll = coll or default_coll()
     db = coll_db(coll)
     c = con(db, ro=True)  # diagnostics never write to the index
-    files = c.execute("SELECT count(*) FROM files").fetchone()[0]
-    chunks = c.execute("SELECT count(*) FROM chunks").fetchone()[0]
-    newest_note = None
-    for (sig,) in c.execute("SELECT sig FROM files"):
-        try: t = int(str(sig).split(":", 1)[0]) / 1e9  # files.sig starts with st_mtime_ns
-        except (TypeError, ValueError): continue
-        newest_note = t if newest_note is None or t > newest_note else newest_note
-    wrote = [os.path.getmtime(p) for p in (db, db + "-wal") if os.path.exists(p)]
-    return {
-        "collection": coll,
-        "collections": collection_names(),
-        "files": files,
-        "chunks": chunks,
-        "last_index_age_s": round(max(0.0, time.time() - max(wrote)), 1) if wrote else None,
-        "last_note_change_age_s": round(max(0.0, time.time() - newest_note), 1) if newest_note else None,
-        "model": MODEL,
-        "dim": DIM,
-        "chunk_chars": CHUNK,
-        "weights": {"facts": WEIGHT_FACTS, "hindsight": WEIGHT_HS, "sessions": WEIGHT_SESS},
-        "rrf_k": RRF_K,
-        "rerank": {"on": bool(RERANK_MODEL), "model": RERANK_MODEL or None, "n": RERANK_N},
-        "daemon": bool(daemon),
-    }
+    try:
+        files = c.execute("SELECT count(*) FROM files").fetchone()[0]
+        chunks = c.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        newest_note = None
+        for (sig,) in c.execute("SELECT sig FROM files"):
+            try: t = int(str(sig).split(":", 1)[0]) / 1e9  # files.sig starts with st_mtime_ns
+            except (TypeError, ValueError): continue
+            newest_note = t if newest_note is None or t > newest_note else newest_note
+        wrote = [os.path.getmtime(p) for p in (db, db + "-wal") if os.path.exists(p)]
+        return {
+            "collection": coll,
+            "collections": collection_names(),
+            "files": files,
+            "chunks": chunks,
+            "last_index_age_s": round(max(0.0, time.time() - max(wrote)), 1) if wrote else None,
+            "last_note_change_age_s": round(max(0.0, time.time() - newest_note), 1) if newest_note else None,
+            "model": MODEL,
+            "dim": DIM,
+            "chunk_chars": CHUNK,
+            "weights": {"facts": WEIGHT_FACTS, "hindsight": WEIGHT_HS, "sessions": WEIGHT_SESS},
+            "rrf_k": RRF_K,
+            "rerank": {"on": bool(RERANK_MODEL), "model": RERANK_MODEL or None, "n": RERANK_N},
+            "daemon": bool(daemon),
+        }
+    finally:
+        c.close()
 
 
 def con(path=None, ro=False):
@@ -162,7 +170,7 @@ def con(path=None, ro=False):
     import sqlite_vec
     p = path or DB
     if ro:
-        c = sqlite3.connect(f"file:{_uri(p)}?mode=ro", uri=True, timeout=30)  # many agents may search at once
+        c = sqlite3.connect(f"{_uri(p)}?mode=ro", uri=True, timeout=30)  # many agents may search at once
     else:
         pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(p, timeout=30)  # many agents may search at once: wait for a lock, don't fail
@@ -196,15 +204,30 @@ def index_identity(c):
     return meta.get("model"), dim, "model" in meta
 
 
+def _file_sig(path):
+    """(dev, inode, mtime_ns) of the index file, or None when it cannot be stat'ed."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
 def check_identity(c):
     """Refuse to read or write an index built with a different model/dimension: vectors from two
     models (or two dimensions) are not comparable, and sqlite-vec would return nonsense.
     The daemon caches the verdict per connection, but re-checks whenever another process commits
-    (data_version changes): a CLI rebuild underneath a warm daemon must fail loudly, not serve
-    query vectors from the old model."""
+    (data_version changes) or the index file is replaced on disk (inode changes): a CLI rebuild
+    underneath a warm daemon must fail loudly, not serve query vectors from the old model/file."""
     ver = c.execute("PRAGMA data_version").fetchone()[0]
     db = c.execute("PRAGMA database_list").fetchone()[2] or DB
-    if _CHECKED.get(id(c)) == (ver, db): return  # same connection, same index file, no commit since
+    sig = _file_sig(db)
+    prev = _CHECKED.get(id(c))
+    if prev == (ver, db, sig): return  # same connection, same index file, no commit since
+    if prev and prev[1] == db and prev[2] and sig and prev[2][:2] != sig[:2]:
+        # `rm index.db && neurovault index` leaves this connection on the old unlinked inode.
+        raise SystemExit(f"refusing: {db} was replaced on disk while this connection held it; "
+                         f"restart the daemon to read the new index")
     model, dim, known = index_identity(c)
     if dim is not None and dim != DIM:
         raise SystemExit(f"refusing: {db} was built with dim {dim}, but VV_DIM={DIM}. "
@@ -218,7 +241,7 @@ def check_identity(c):
         raise SystemExit(f"refusing: {db} predates model tracking, so its vectors may not come from VV_MODEL={MODEL}. "
                          f"Run `neurovault index` (it rebuilds for this model) before searching.")
     if len(_CHECKED) > 256: _CHECKED.clear()  # threads come and go; ids get reused after a GC
-    _CHECKED[id(c)] = (ver, db)
+    _CHECKED[id(c)] = (ver, db, sig)
 
 
 def drop_observations(text):
@@ -244,7 +267,7 @@ def chunk(text):
     while i < len(text):
         out.append(text[i:i + CHUNK])
         if i + CHUNK >= len(text): break
-        i += CHUNK - OVERLAP
+        i += max(1, CHUNK - OVERLAP)  # the import guard keeps this positive; clamp defensively
     return out
 
 
@@ -272,10 +295,11 @@ def chunk_md(text, title):
     for crumb, sec in secs:
         sec = sec.strip()
         room = max(CHUNK - len(crumb) - 2, 200); i = 0
+        ov = min(OVERLAP, max(0, room // 2))  # never let the overlap approach the whole window
         while i < len(sec):
             out.append(f"{crumb}\n{sec[i:i + room]}")
             if i + room >= len(sec): break
-            i += max(1, room - OVERLAP)  # OVERLAP >= room must not spin forever
+            i += max(1, room - ov)  # a 1-char step would explode the index
     return out
 
 
@@ -335,19 +359,35 @@ def _clear(c):
     c.commit()
 
 
-def index():
+def writer_lock(db, blocking=True):
+    """Take the one index writer lock. Returns the open lock file (keep it alive until done), or
+    None when non-blocking and another writer holds it. index() and tools/sync_facts.py share this
+    lock so a fact sync can never interleave with a rebuild."""
     import fcntl
+    f = open(db + ".lock", "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        return f
+    except BlockingIOError:
+        f.close(); return None
+
+
+def index():
     pathlib.Path(DB).parent.mkdir(parents=True, exist_ok=True)
-    lock = open(DB + ".lock", "w")
-    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one writer at a time; a second run just skips
-    except BlockingIOError: print("index already running, skipped", flush=True); return
+    lock = writer_lock(DB, blocking=False)  # one writer at a time; a second run just skips
+    if lock is None: print("index already running, skipped", flush=True); return
     from fastembed import TextEmbedding
     c = con()
     disk = {}
+    roots_real = [r.resolve() for r in VAULTS.values()]
     for pre, root in VAULTS.items():
         for p in root.rglob("*.md"):
             rel = pre + str(p.relative_to(root))
             if any(s in rel for s in SKIP): continue
+            if p.is_symlink():
+                real = p.resolve()
+                if not any(real == rr or str(real).startswith(str(rr) + os.sep) for rr in roots_real):
+                    continue  # a vault symlink must not pull text from outside the configured roots
             st = p.stat(); tag = "v2" if rel.startswith(HS) else "r1" if ROWS and not rel.startswith(SESS) else ""
             disk[rel] = f"{st.st_mtime_ns}:{st.st_size}:{tag}+{CHUNK_META}"
     known = dict(c.execute("SELECT path,sig FROM files"))
@@ -362,6 +402,11 @@ def index():
         raise SystemExit(f"refusing to drop {len(gone)}/{len(known)} indexed files: vault looks empty or wrong "
                          f"({dict(list({k: str(v) for k, v in VAULTS.items()}.items())[:3])}). "
                          f"Indexed paths still on disk? Set VV_FORCE=1 to override.")
+    if known and not disk and os.environ.get("VV_FORCE") != "1":
+        # The percentage guard above never fires on a small vault (e.g. 3 files), so an empty/wrong
+        # VV_HOME would still wipe it. Refuse any "all indexed files vanished" without an explicit force.
+        raise SystemExit(f"refusing to empty the index: vault {list(VAULTS)[:3]} is empty but {len(known)} files "
+                         f"are indexed. Wrong VV_HOME/VV_VAULTS? Set VV_FORCE=1 to override.")
     if rebuild:
         print(f"rebuilding index: {reason}", flush=True)
         _clear(c); known = {}; gone = set()
@@ -394,9 +439,10 @@ def index():
         c.commit(); done += 1
         if done % 5 == 0 or done == len(todo):
             print(f"  {done}/{len(todo)} files, {time.time()-t0:.0f}s", flush=True)
-    c.execute("INSERT INTO fts(fts) VALUES('optimize')") if todo else None
+    if todo: c.execute("INSERT INTO fts(fts) VALUES('optimize')")
     n_sup = rebuild_superseded(c)  # cache '## Changed' pairs so searching no longer LIKE-scans every chunk
     c.commit(); print(f"done ({n_sup} supersede pairs cached)", flush=True)
+    lock.close()  # release the writer lock now, not when the interpreter happens to collect it
 
 
 def drop(c, rel):
@@ -417,20 +463,29 @@ def _rank(c, q, pool):
     words = re.findall(r"[\w\-.]+", q)
     if os.environ.get("VV_STOP") == "1":
         words = [w for w in words if w.lower() not in STOPWORDS]
+    title_pats = []
+    if os.environ.get("VV_FIELD", "1") != "0":  # title/path words count more than body words
+        # Word-boundary match with light plural/verb suffixes: "osprey" still boosts Ospreys.md,
+        # but "port" no longer boosts Reports.md (the old substring test did both).
+        title_pats = [re.compile(rf"(?<![\w]){re.escape(w.lower())}(?:s|es|ed|ing|ment)?(?![\w])")
+                      for w in words if len(w) > 3]
     fq = " OR ".join('"%s"' % w.replace('"', "") for w in words if len(w) > 2)
     lists = []
     vrank = {}
     mode = os.environ.get("VV_MODE", "hybrid")  # hybrid | fts | vec  (ablation / debugging)
     if fq and mode != "vec":
-        lists.append([r[0] for r in c.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT ?", (fq, pool))])
+        fl = [r[0] for r in c.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT ?", (fq, pool))]
+        if fl: lists.append(fl)
     global _EMB
     if mode != "fts":
       if _EMB is None:
-        _EMB = embedder()
+        with _EMB_LOCK:
+          if _EMB is None: _EMB = embedder()
       qe = qprefix(q)
       v = next(iter(_EMB.embed([qe])))
       vl = [r[0] for r in c.execute("SELECT rowid FROM vec WHERE embedding MATCH ? AND k=? ORDER BY distance", (vec_blob(v), pool))]
-      lists.append(vl); vrank = {rid: i for i, rid in enumerate(vl)}
+      if vl: lists.append(vl)
+      vrank = {rid: i for i, rid in enumerate(vl)}
     score = {}
     for l in lists:
         for rank, rid in enumerate(l):
@@ -448,16 +503,20 @@ def _rank(c, q, pool):
             score[rid] *= WEIGHT_HS
         elif path.startswith(SESS):
             score[rid] *= WEIGHT_SESS
-        if os.environ.get("VV_FIELD", "1") != "0":  # title/path words count more than body words
+        if title_pats:
             pl = path.lower()
-            title_hit = sum(1 for w in words if len(w) > 3 and w.lower() in pl)
+            title_hit = sum(1 for pat in title_pats if pat.search(pl))
             if title_hit:
-                score[rid] *= 1 + 0.35 * title_hit / max(1, len([w for w in words if len(w) > 3]))
+                score[rid] *= 1 + 0.35 * title_hit / max(1, len(title_pats))
         if HALF_LIFE and path.startswith((HS, SESS)):  # logs: newer beats older
             m = re.search(r"(\d{4})-(\d{2})-(\d{2})", path)
             if m:
-                age = max(0, (datetime.date.today() - datetime.date(*map(int, m.groups()))).days)
-                score[rid] *= max(FLOOR, 0.5 ** (age / HALF_LIFE))
+                try:
+                    age = max(0, (datetime.date.today() - datetime.date(*map(int, m.groups()))).days)
+                except ValueError:
+                    age = None  # malformed date in a log path: skip the age weight
+                if age is not None:
+                    score[rid] *= max(FLOOR, 0.5 ** (age / HALF_LIFE))
     srt = sorted((r for r in score if score[r] > 0), key=lambda r: (score[r], -vrank.get(r, 1e9)), reverse=True)
     # score dict in rank order: equal scores keep this tie-break. lists = how many half-lists voted,
     # so search() can normalise confidence when a query has only one half (VV_MODE=fts|vec, empty fts).
@@ -470,8 +529,10 @@ def _rerank(q, hits, c):
         return hits
     global _RERANKER
     if _RERANKER is None:
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
-        _RERANKER = TextCrossEncoder(model_name=RERANK_MODEL)
+        with _RERANK_LOCK:
+            if _RERANKER is None:
+                from fastembed.rerank.cross_encoder import TextCrossEncoder
+                _RERANKER = TextCrossEncoder(model_name=RERANK_MODEL)
     # hits can be (score, path, n, text) or (score, rid, path, n, text)
     texts = [h[-1] for h in hits]
     scores = list(_RERANKER.rerank(q, texts))
@@ -485,7 +546,7 @@ CHANGE = re.compile(r"`([^`]+)`\s*→\s*`([^`]+)`")
 def _scan_superseded(c):
     """(old, new) pairs from '## Changed' lines on pages: '- YYYY-MM-DD: `old` → `new` ...'."""
     out = []
-    for (text,) in c.execute("SELECT text FROM chunks WHERE text LIKE '%→%' AND path NOT LIKE ? AND path NOT LIKE ?", (HS + "%", SESS + "%")):
+    for (text,) in c.execute("SELECT text FROM chunks WHERE text LIKE '%→%' AND path NOT GLOB ? AND path NOT GLOB ?", (HS + "*", SESS + "*")):
         for line in text.splitlines():
             if re.match(r"\s*- \d{4}-\d{2}(-\d{2})?:", line):
                 for old, new in CHANGE.findall(line):
@@ -540,6 +601,7 @@ def search(q, k=8, pool=40, alts=(), coll=None, rerank=None, meta=None):
     normalised value and the top1-top2 gap, so a caller can decide whether to escalate (deep
     rerank) or rewrite. The reranker reorders the hits, but never changes these values."""
     coll = coll or default_coll()
+    pool = max(pool, k)
     cons = thread_cons()
     c = cons.get(coll)
     if c is None: c = cons[coll] = con(coll_db(coll), ro=True)  # search never writes the index
@@ -618,7 +680,7 @@ def request(req):
     if op == "health":
         return json.dumps(health(coll))
     if op != "search":
-        raise ValueError(f"unknown op {op!r}; use 'search' or 'health'")
+        raise ValueError(f"unknown op {op!r}; use 'search', 'health' or 'ping'")
     if coll in _UNAVAILABLE:  # built with another model: say why, do not answer from the wrong index
         raise ValueError(f"collection {coll!r} is unavailable: {_UNAVAILABLE[coll]}")
     q = str(req.get("q") or "")
@@ -626,8 +688,11 @@ def request(req):
         raise ValueError("q is required")
     k = max(1, min(int(req.get("k") or 8), 50))
     chars = max(80, min(int(req.get("chars") or 500), 4000))  # excerpt chars, not the ranking pool
+    alts = req.get("alts") or []
+    if not isinstance(alts, list) or not all(isinstance(a, str) for a in alts):
+        raise ValueError("alts must be a list of strings")
     meta = {}
-    hits = search(q, k, alts=req.get("alts") or [], coll=coll, rerank=req.get("rerank"), meta=meta)
+    hits = search(q, k, alts=alts, coll=coll, rerank=req.get("rerank"), meta=meta)
     head = f"# confidence {meta['conf']:.2f}  gap {meta['gap']:.2f}\n" if CONF and hits else ""
     return head + "".join(f"### {p} #{n}  ({s:.4f})\n{t[:chars].strip()}\n\n" for s, p, n, t in hits)
 
@@ -759,10 +824,13 @@ def _serve():
     for _sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(_sig, bye)
     colls = collection_names()
-    for cc in colls:  # a collection built with another model is skipped, not fatal
+    for cc in colls:  # one bad collection must not take the whole daemon down
         try: search("warmup", 1, coll=cc)
         except SystemExit as e:
             _UNAVAILABLE[cc] = str(e)
+            print(f"skipping collection {cc!r}: {e}", flush=True)
+        except (sqlite3.Error, OSError) as e:
+            _UNAVAILABLE[cc] = f"cannot open collection index: {e}"
             print(f"skipping collection {cc!r}: {e}", flush=True)
     # preload cross-encoder if enabled
     if RERANK_MODEL:
@@ -793,12 +861,20 @@ def main(argv=None):
         a.q = [a.cmd] + a.q; a.cmd = "search"
     if a.cmd == "index": index()
     elif a.cmd == "stats":
-        try: c = con(ro=True)  # read-only: stats must never create or migrate an index
-        except sqlite3.OperationalError as e: raise SystemExit(f"stats: cannot read {DB}: {e}")
-        print(c.execute("SELECT count(*) FROM files").fetchone(), c.execute("SELECT count(*) FROM chunks").fetchone())
+        try: path = coll_db(a.coll or default_coll())
+        except ValueError as e: raise SystemExit(str(e))
+        try: c = con(path, ro=True)  # read-only: stats must never create or migrate an index
+        except sqlite3.OperationalError as e: raise SystemExit(f"stats: cannot read {path}: {e}")
+        try:
+            print(c.execute("SELECT count(*) FROM files").fetchone(), c.execute("SELECT count(*) FROM chunks").fetchone())
+        finally:
+            c.close()
     elif a.cmd == "health":
         try: print(json.dumps(health(a.coll, daemon=False), indent=2))
-        except sqlite3.OperationalError as e: raise SystemExit(f"health: cannot read {DB}: {e}")
+        except ValueError as e:
+            raise SystemExit(str(e))
+        except sqlite3.OperationalError as e:
+            raise SystemExit(f"health: cannot read {coll_db(a.coll or default_coll())}: {e}")
     elif a.cmd == "mcp-config":
         if not a.q:
             raise SystemExit("usage: neurovault mcp-config <hermes|opencode|codex|claude|pi>")
@@ -809,16 +885,22 @@ def main(argv=None):
         _serve()
     elif a.cmd == "search":
         q = " ".join(a.q)
+        coll = a.coll or default_coll()
         try:  # fast path: warm server; any failure -> load the model here instead
-            import socket, json
+            import socket
             cl = socket.socket(socket.AF_UNIX); cl.settimeout(30); cl.connect(os.environ.get("VV_SOCK", DB + ".sock"))
-            cl.sendall((json.dumps({"q": q, "k": a.k, "alts": a.alt, "coll": a.coll}) + "\n").encode())
+            cl.sendall((json.dumps({"q": q, "k": a.k, "alts": a.alt, "coll": coll}) + "\n").encode())
             buf = b""
             while (d := cl.recv(65536)): buf += d
-            if buf and not buf.startswith(b"ERR "): sys.stdout.write(buf.decode()); sys.exit(0)
+            if buf.startswith(b"ERR "):
+                sys.stderr.write(buf.decode()); sys.exit(1)  # a daemon refusal is not "no socket": do not mask it
+            if buf: sys.stdout.write(buf.decode()); sys.exit(0)
         except (OSError, ValueError): pass
-        for s, p, n, t in search(q, a.k, alts=a.alt, coll=a.coll):
-            print(f"### {p} #{n}  ({s:.4f})\n{t[:500].strip()}\n")
+        try:
+            for s, p, n, t in search(q, a.k, alts=a.alt, coll=coll):
+                print(f"### {p} #{n}  ({s:.4f})\n{t[:500].strip()}\n")
+        except ValueError as e:
+            raise SystemExit(str(e))
 
 
 if __name__ == "__main__":

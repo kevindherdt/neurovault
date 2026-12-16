@@ -11,6 +11,8 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import os
+import pathlib
 import re
 import socket
 import sqlite3
@@ -56,10 +58,44 @@ SEARCH_SCHEMA: dict[str, Any] = {
 
 def _cfg() -> dict:
     get = _state.get("get")
-    try:
-        return dict(get() or {}) if callable(get) else {}
-    except Exception:  # noqa: BLE001
-        return {}
+    out: dict[str, Any] = {}
+    if callable(get):
+        try:
+            value = get()
+            if isinstance(value, dict):
+                out = dict(value)
+            else:
+                raise TypeError  # ctx.get_config(key) API: read keys below
+        except TypeError:
+            for key in ("socket", "db", "collection", "top_k", "reranker", "rerank_n"):
+                try:
+                    value = get(key)
+                except Exception:  # noqa: BLE001
+                    continue
+                if value is not None:
+                    out[key] = value
+        except Exception:  # noqa: BLE001
+            return {}
+    # Zero-config installs: env, then the installer's default paths when they exist.
+    # Explicit plugin settings still win.
+    if not out.get("socket"):
+        sock = os.environ.get("NEUROVAULT_SOCK") or os.environ.get("VV_SOCK")
+        default = pathlib.Path.home() / ".neurovault" / "index.db.sock"
+        if not sock and default.is_socket():
+            sock = str(default)
+        if sock:
+            out["socket"] = sock
+    if not out.get("db"):
+        db = os.environ.get("NEUROVAULT_DB") or os.environ.get("VV_DB")
+        default = pathlib.Path.home() / ".neurovault" / "index.db"
+        if not db and default.is_file():
+            db = str(default)
+        if db:
+            out["db"] = db
+    for key in ("socket", "db"):
+        if isinstance(out.get(key), str):
+            out[key] = str(pathlib.Path(out[key]).expanduser())
+    return out
 
 
 def _socket_request(sock_path: str, payload: dict, timeout: float = 10.0) -> str:
@@ -101,7 +137,7 @@ def _fts_fallback(db_path: str, q: str, k: int, chars: int = 400) -> str:
     if not terms:
         return "No results."
     match = " OR ".join(f'"{t}"' for t in terms)
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    con = sqlite3.connect(pathlib.Path(db_path).expanduser().absolute().as_uri() + "?mode=ro", uri=True, timeout=10)
     try:
         rows = con.execute(
             "SELECT c.path, substr(c.text,1,?) FROM fts f JOIN chunks c ON c.id=f.rowid "
@@ -115,13 +151,35 @@ def _fts_fallback(db_path: str, q: str, k: int, chars: int = 400) -> str:
     return "\n\n".join(f"### {p}\n{t}" for p, t in rows)
 
 
+def _collection_db(cfg: dict, coll: str) -> str:
+    """Collection -> fallback DB path. Unknown collections never silently fall back to the main DB."""
+    raw = os.environ.get("NEUROVAULT_COLLECTIONS") or os.environ.get("VV_COLLECTIONS") or ""
+    mapping = dict(x.split("=", 1) for x in raw.split(",") if "=" in x)
+    configured_coll = str(cfg.get("collection") or "")
+    if not coll:
+        coll = configured_coll or (next(iter(mapping), "") if mapping else "main")
+    if mapping:
+        if coll in mapping:
+            return str(pathlib.Path(mapping[coll]).expanduser())
+        raise ValueError(f"unknown collection {coll!r}; configured: {', '.join(sorted(mapping)) or 'main'} "
+                         "(set NEUROVAULT_COLLECTIONS)")
+    db = str(cfg.get("db") or "")
+    if coll in (configured_coll, "main", ""):
+        return db  # may be "" when nothing is configured; handle_search reports that clearly
+    available = list(dict.fromkeys(x for x in (configured_coll, "main") if x)) or ["main"]
+    raise ValueError(f"unknown collection {coll!r}; configured: {', '.join(available)} "
+                     "(set NEUROVAULT_COLLECTIONS)")
+
+
 def handle_search(args: Any, **_: Any) -> str:
     a = args if isinstance(args, dict) else {}
     if isinstance(args, str):
         try:
-            a = json.loads(args) or {}
+            decoded = json.loads(args)
         except ValueError:
             a = {"query": args}
+        else:
+            a = decoded if isinstance(decoded, dict) else {"query": args}
     q = str(a.get("query") or "").strip()
     if not q:
         return json.dumps({"error": "query is required"})
@@ -136,7 +194,6 @@ def handle_search(args: Any, **_: Any) -> str:
         return json.dumps({"error": f"depth must be 'fast' or 'deep' (got {depth!r})"})
     coll = str(a.get("collection") or cfg.get("collection") or "")  # empty = let the daemon pick its default
     sock_path = str(cfg.get("socket") or "")
-    db_path = str(cfg.get("db") or "")
     note = ""
     if sock_path:
         try:
@@ -149,10 +206,14 @@ def handle_search(args: Any, **_: Any) -> str:
             note = f"degraded: word-only (daemon unreachable: {e})\n"
     else:
         note = "degraded: word-only (no daemon configured)\n"
-    if not db_path:
+    try:
+        fallback_db = _collection_db(cfg, coll)
+    except ValueError as e:
+        return json.dumps({"error": str(e)})
+    if not fallback_db:
         return json.dumps({"error": "neurovault not configured: set socket and/or db in plugin config"})
     try:
-        return note + _fts_fallback(db_path, q, limit, chars)
+        return note + _fts_fallback(fallback_db, q, limit, chars)
     except sqlite3.Error as e:
         log.warning("neurovault_search word-only fallback failed: %s", e)
         return json.dumps({"error": f"neurovault_search failed: {e}"})

@@ -1,5 +1,5 @@
 name: neurovault
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 api_version: 1
 kind: standalone
@@ -18,14 +18,14 @@ provides_tools:
 config_schema:
   socket:
     type: str
-    default: ""
+    default: "~/.neurovault/index.db.sock"
     label: Daemon socket
-    description: Unix socket of the running neurovault daemon (e.g. ~/.neurovault/index.db.sock). Empty = use db fallback only.
+    description: Unix socket of the running neurovault daemon. Empty/absent falls back to NEUROVAULT_SOCK/VV_SOCK or ~/.neurovault/index.db.sock when it exists; without a socket the tool uses the db fallback only.
   db:
     type: str
-    default: ""
+    default: "~/.neurovault/index.db"
     label: Index database
-    description: Path to the SQLite index. Used for the word-only fallback when the daemon is unreachable.
+    description: Path to the SQLite index. Empty/absent falls back to NEUROVAULT_DB/VV_DB or ~/.neurovault/index.db when it exists. Used for the word-only fallback when the daemon is unreachable.
   collection:
     type: str
     default: main

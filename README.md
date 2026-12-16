@@ -132,7 +132,6 @@ The questions are private, so you cannot rerun *this* chart. You can run the sam
   weights that looked attractive on chunk counts were the wrong lever. And the public easy/hard sets
   are saturated: they catch regressions but cannot rank these arms. This snapshot is the author's own
   notes, so the private column is not reproducible by outsiders; the public numbers are.
-- **English only** by default (`bge-small-en`). Set `VV_MODEL` / `VV_DIM` for another model and re-index.
 - **English only** by default (`bge-small-en`). For Dutch, French or any of ~50 other languages,
   install with `NV_PRESET=multilingual` (or set `VV_MODEL` / `VV_DIM`) and re-index. On the public
   Dutch/French set below, the multilingual model answers 30/30 instead of 28/30, mostly by finding
@@ -226,7 +225,8 @@ VV_RERANKER=jinaai/jina-reranker-v1-turbo-en $PY bench/eval_questions.py questio
 
 ## Using it from an agent
 
-Both doors expose the same three tools; both follow the same error rules.
+The MCP server exposes all three tools; the Hermes plugin exposes `neurovault_search` and follows the
+same error rules. (Read and health stay MCP-only; search results still include the note path you can open.)
 
 | Tool | What it does |
 |---|---|

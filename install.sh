@@ -25,19 +25,28 @@ if command -v uv >/dev/null; then uv pip install -q --python "$NV_PREFIX/venv/bi
 else "$NV_PREFIX/venv/bin/pip" install -q --upgrade fastembed sqlite-vec; fi
 sub() { sed -e "s#@@SRC@@#$SRC#g" -e "s#@@PREFIX@@#$NV_PREFIX#g" -e "s#@@VAULT@@#$NV_VAULT#g" -e "s#@@PY@@#$NV_PREFIX/venv/bin/python#g" -e "s#@@MODEL@@#$NV_MODEL#g" -e "s#@@DIM@@#$NV_DIM#g" "$1"; }
 sub "$SRC/tools/templates/neurovault.sh" > "$NV_BIN/neurovault"; chmod +x "$NV_BIN/neurovault"
-# Hermes plugin: only when asked for (NV_PLUGIN=1) or when no other vault_search tool is installed,
-# so a machine that already has one does not end up with two overlapping search tools.
+# Hermes plugin: only when asked for (NV_PLUGIN=1) or when no other plugin provides the same
+# neurovault_search tool, so a machine that already has one does not end up with duplicates.
 if [ -z "${NV_NO_PLUGIN:-}" ]; then
-  other=$(grep -rls 'vault_search' "$NV_HERMES_HOME/plugins" --include=plugin.yaml 2>/dev/null | grep -v '/neurovault/' || true)
+  other=$(grep -rls 'neurovault_search' "$NV_HERMES_HOME/plugins" --include=plugin.yaml 2>/dev/null | grep -v '/plugins/neurovault/plugin.yaml' || true)
   if [ "${NV_PLUGIN:-0}" = 1 ] || [ -z "$other" ]; then
     mkdir -p "$NV_HERMES_HOME/plugins"; rm -rf "$NV_HERMES_HOME/plugins/neurovault"
     cp -r "$SRC/plugin/neurovault" "$NV_HERMES_HOME/plugins/neurovault"
     echo "Hermes plugin installed at $NV_HERMES_HOME/plugins/neurovault"
+    if command -v hermes >/dev/null 2>&1; then
+      hermes config set plugins.entries.neurovault.settings.socket "$NV_PREFIX/index.db.sock" >/dev/null 2>&1 || true
+      hermes config set plugins.entries.neurovault.settings.db "$NV_PREFIX/index.db" >/dev/null 2>&1 || true
+      hermes config set plugins.entries.neurovault.settings.collection main >/dev/null 2>&1 || true
+      hermes plugins enable neurovault >/dev/null 2>&1 || true
+    else
+      echo "Next: enable the plugin and set socket=$NV_PREFIX/index.db.sock, db=$NV_PREFIX/index.db in Hermes (Settings -> neurovault, or 'hermes plugins enable neurovault')."
+    fi
   else
-    echo "Hermes plugin skipped: $other already provides a vault_search tool (set NV_PLUGIN=1 to force)"
+    echo "Hermes plugin skipped: $other already provides a neurovault_search tool (set NV_PLUGIN=1 to force)"
   fi
 fi
 [ -z "$(ls -A "$NV_VAULT" 2>/dev/null)" ] && printf '# Welcome\nDrop Markdown notes in this folder; `neurovault index` makes them searchable.\n' > "$NV_VAULT/Welcome.md"
+echo "Indexing $NV_VAULT (first run downloads the embedding model; a large vault can take several minutes)..."
 "$NV_BIN/neurovault" index
 # Start the warm daemon only after the index exists, so it warms up on a correctly-stamped DB.
 # A daemon that cached an empty DB would answer queries with the wrong model until restarted.
