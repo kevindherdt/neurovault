@@ -176,6 +176,75 @@ class Index(unittest.TestCase):
         self.assertNotIn("Linked.md", paths, "a symlink out of the vault must not be indexed")
         self.assertIn("InsideLink.md", paths)
 
+    def test_top_level_tools_folder_is_skipped(self):
+        (self.vault / "_tools").mkdir()
+        (self.vault / "_tools" / "top.md").write_text("# Top tools\n\nthe top skip marker\n")
+        (self.vault / "Projects" / "_tools").mkdir()
+        (self.vault / "Projects" / "_tools" / "nested.md").write_text("# Nested\n\nthe nested skip marker\n")
+        (self.vault / "Projects" / "my_tools.md").write_text("# My tools\n\na regular tools note\n")
+        self.engine("vv_tools").index()
+        paths = {p for (p,) in sqlite3.connect(self.db).execute("SELECT path FROM chunks")}
+        self.assertNotIn("_tools/top.md", paths, "a top-level _tools folder must be skipped")
+        self.assertNotIn("Projects/_tools/nested.md", paths, "a nested _tools folder must stay skipped")
+        self.assertIn("Projects/ports.md", paths)
+        self.assertIn("Projects/my_tools.md", paths, "a note whose name contains _tools is not a _tools folder")
+
+    def test_directory_named_md_does_not_abort_index(self):
+        (self.vault / "Projects" / "NotAFile.md").mkdir()
+        self.engine("vv_dirmd").index()
+        paths = {p for (p,) in sqlite3.connect(self.db).execute("SELECT path FROM chunks")}
+        self.assertIn("Projects/ports.md", paths)
+        self.assertNotIn("Projects/NotAFile.md", paths)
+
+    def test_unreadable_file_does_not_abort_index(self):
+        bad = self.vault / "Projects" / "bad.md"
+        bad.write_text("# Bad\n\nthis note cannot be read\n")
+        real_read_text = pathlib.Path.read_text
+
+        def fake_read_text(p, *a, **kw):
+            if p == bad:
+                raise OSError("simulated unreadable note")
+            return real_read_text(p, *a, **kw)
+
+        pathlib.Path.read_text = fake_read_text
+        try:
+            self.engine("vv_badread").index()
+        finally:
+            pathlib.Path.read_text = real_read_text
+        paths = {p for (p,) in sqlite3.connect(self.db).execute("SELECT path FROM chunks")}
+        self.assertIn("Projects/ports.md", paths)
+        self.assertNotIn("Projects/bad.md", paths)
+
+
+class EmptyIndexReplies(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.db = self.tmp / "index.db"
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _request_empty(self, name, conf):
+        v = load(name, VV_HOME=str(self.tmp / "vault"), VV_DB=str(self.db), VV_CONF=conf)
+        c = v.con(); c.close()  # schema, zero chunks
+        old_mode = os.environ.get("VV_MODE")
+        os.environ["VV_MODE"] = "fts"
+        try:
+            return v.request({"op": "search", "q": "anything"})
+        finally:
+            if old_mode is None: os.environ.pop("VV_MODE", None)
+            else: os.environ["VV_MODE"] = old_mode
+
+    def test_empty_index_search_reply_is_no_results(self):
+        reply = self._request_empty("vv_empty_on", "1")
+        self.assertTrue(reply, "an empty index must not produce an empty wire reply")
+        self.assertEqual(reply.strip(), "No results.")
+
+    def test_empty_index_search_reply_with_confidence_off(self):
+        reply = self._request_empty("vv_empty_off", "0")
+        self.assertTrue(reply, "an empty index must not produce an empty wire reply")
+        self.assertEqual(reply.strip(), "No results.")
+
 
 class CliErrors(unittest.TestCase):
     def setUp(self):
@@ -194,6 +263,36 @@ class CliErrors(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, (args, r.stdout, r.stderr))
             self.assertIn("unknown collection", r.stderr, (args, r.stdout, r.stderr))
             self.assertNotIn("Traceback", r.stderr + r.stdout, (args, r.stdout, r.stderr))
+
+    def test_search_cli_prints_no_results_for_empty_or_empty_reply(self):
+        v = load("vv_cli_seed", VV_HOME=str(self.tmp / "vault"), VV_DB=str(self.db), VV_MODE="fts")
+        c = v.con(); c.close()
+        for i, reply in enumerate((b"", b"No results.\n")):
+            sock = self.tmp / f"cli{i}.sock"
+            srv = socket.socket(socket.AF_UNIX); srv.bind(str(sock)); srv.listen(1)
+
+            def serve_once(srv=srv, reply=reply):
+                try:
+                    cn, _ = srv.accept()
+                    try:
+                        cn.recv(65536)
+                        cn.sendall(reply)
+                    finally:
+                        cn.close()
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=serve_once, daemon=True); t.start()
+            e = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "VIRTUAL_ENV")}
+            e.update(VV_HOME=str(self.tmp / "vault"), VV_DB=str(self.db), VV_MODE="fts",
+                     VV_SOCK=str(sock))
+            try:
+                r = subprocess.run([PY, str(ENGINE), "search", "zzzz"], env=e,
+                                   capture_output=True, text=True, timeout=60)
+            finally:
+                t.join(10)
+            self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+            self.assertEqual(r.stdout.strip(), "No results.", (reply, r.stdout, r.stderr))
 
 
 def wait_daemon(sock, proc, timeout=90):

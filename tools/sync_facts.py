@@ -21,6 +21,23 @@ PATH = "HINDSIGHT/facts"  # prefix; each fact's chunk path is PATH/<type>/<YYYY-
 PGLOB = PATH + "*"  # matches both the bare PATH (pre-type-layout rows) and PATH/<type>/<date>;
 # GLOB, not LIKE: LIKE is case-insensitive, so it would also match a vault folder named hindsight/facts
 PAGE = 1000
+MALFORMED_WARN_LIMIT = 10
+
+
+def malformed_reason(f):
+    """Why a bank item cannot be mirrored, or None when it is usable."""
+    if not isinstance(f, dict):
+        return "item is not an object"
+    fid = f.get("id")
+    if not isinstance(fid, str) or not fid.strip():
+        return "missing/invalid id"
+    ft = f.get("fact_type")
+    if not isinstance(ft, str) or not ft.strip():
+        return "missing/invalid fact_type"
+    text = f.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return "missing/invalid text"
+    return None
 
 
 def fact_path(f):
@@ -72,7 +89,20 @@ def main():
     c.execute("CREATE TABLE IF NOT EXISTS factmap(fid TEXT PRIMARY KEY, chunk_id INTEGER, th TEXT)")
     c.commit()
     have = {fid: (cid, h) for fid, cid, h in c.execute("SELECT fid, chunk_id, th FROM factmap")}
-    stats = {"bank_facts": len(facts), "seeded": 0, "inserted": 0, "updated": 0, "repathed": 0, "deleted": 0}
+    stats = {"bank_facts": len(facts), "skipped_malformed": 0, "seeded": 0, "inserted": 0,
+             "updated": 0, "repathed": 0, "deleted": 0}
+    valid = []
+    for i, f in enumerate(facts):
+        reason = malformed_reason(f)
+        if reason:
+            stats["skipped_malformed"] += 1
+            if stats["skipped_malformed"] <= MALFORMED_WARN_LIMIT:
+                print(f"sync_facts: skipping malformed bank item #{i}: {reason}", flush=True)
+            continue
+        valid.append((f["id"], f["fact_type"], f["text"], f))
+    if stats["skipped_malformed"] > MALFORMED_WARN_LIMIT:
+        print(f"sync_facts: skipped {stats['skipped_malformed']} malformed bank items "
+              f"(showing first {MALFORMED_WARN_LIMIT} warnings)", flush=True)
 
     if not have:  # legacy mirror built without factmap: seed by exact text match, no embedding
         by_text = {}
@@ -80,11 +110,11 @@ def main():
                                    " AND path NOT IN (SELECT path FROM files)", (PGLOB,)):
             by_text.setdefault(text, rid)
         rows = []
-        for f in facts:
-            text = f"[{f['fact_type']}] {f['text']}"
+        for fid, ft, raw, f in valid:
+            text = f"[{ft}] {raw}"
             rid = by_text.get(text)
             if rid is not None:
-                rows.append((f["id"], rid, th(text)))
+                rows.append((fid, rid, th(text)))
         c.executemany("INSERT OR IGNORE INTO factmap(fid, chunk_id, th) VALUES(?,?,?)", rows)
         c.commit()
         have = {fid: (cid, h) for fid, cid, h in c.execute("SELECT fid, chunk_id, th FROM factmap")}
@@ -125,10 +155,9 @@ def main():
 
     seen = set()
     pending = []
-    for f in facts:
-        fid = f["id"]
+    for fid, ft, raw, f in valid:
         seen.add(fid)
-        path, text = fact_path(f), f"[{f['fact_type']}] {f['text']}"
+        path, text = fact_path(f), f"[{ft}] {raw}"
         cur = have.get(fid)
         if cur is None:
             pending.append((fid, path, text, "inserted", None))

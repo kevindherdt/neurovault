@@ -36,13 +36,3 @@ config_schema:
     default: 5
     label: Results
     description: Default number of excerpts returned.
-  reranker:
-    type: str
-    default: ""
-    label: Reranker model
-    description: Cross-encoder model for reranking (e.g. jinaai/jina-reranker-v1-turbo-en). Empty = disabled.
-  rerank_n:
-    type: int
-    default: 10
-    label: Rerank pool
-    description: Number of top hits to rerank (8-15 recommended).

@@ -123,8 +123,13 @@ def _socket_request(sock_path: str, payload: dict, timeout: float = 10.0) -> str
     text = buf.decode(errors="replace").strip()
     if text.startswith("ERR "):
         raise DaemonError(text[4:].strip() or "daemon returned an empty error")
+    op = payload.get("op") or "search"
     if not text:
+        if op == "search":
+            return "No results."
         raise DaemonError("daemon returned an empty reply")
+    if op == "search" and text == "No results.":
+        return "No results."
     return text
 
 

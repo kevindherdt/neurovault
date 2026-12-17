@@ -78,7 +78,7 @@ def fact_type(path, text):
         if seg: return seg
     m = re.match(r"\[([a-z_]+)\]", text)
     return m.group(1).lower() if m else ""
-DEFAULT_SKIP = ("Credentials/", ".obsidian/", ".neurovault/", ".git/", ".trash/", "/_tools/")
+DEFAULT_SKIP = ("Credentials/", ".obsidian/", ".neurovault/", ".git/", ".trash/", "_tools/")
 SKIP = tuple(x for x in os.environ.get("VV_SKIP", "").split(",") if x) + DEFAULT_SKIP  # VV_SKIP adds your own private folders
 _AGENT_LAYOUT = "agent/" in VAULTS
 HS = os.environ.get("VV_HS_PREFIX") or ("agent/Memories/hindsight/" if _AGENT_LAYOUT else "Memories/hindsight/")
@@ -384,11 +384,16 @@ def index():
         for p in root.rglob("*.md"):
             rel = pre + str(p.relative_to(root))
             if any(s in rel for s in SKIP): continue
+            if not p.is_file(): continue  # rglob('*.md') also yields directories named *.md
             if p.is_symlink():
                 real = p.resolve()
                 if not any(real == rr or str(real).startswith(str(rr) + os.sep) for rr in roots_real):
                     continue  # a vault symlink must not pull text from outside the configured roots
-            st = p.stat(); tag = "v2" if rel.startswith(HS) else "r1" if ROWS and not rel.startswith(SESS) else ""
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            tag = "v2" if rel.startswith(HS) else "r1" if ROWS and not rel.startswith(SESS) else ""
             disk[rel] = f"{st.st_mtime_ns}:{st.st_size}:{tag}+{CHUNK_META}"
     known = dict(c.execute("SELECT path,sig FROM files"))
     rebuild, reason = _index_action(c)
@@ -417,28 +422,39 @@ def index():
         drop(c, rel); c.execute("DELETE FROM files WHERE path=?", (rel,))
     todo = [r for r in disk if known.get(r) != disk[r]]
     print(f"{len(todo)} files to (re)index, {len(disk)-len(todo)} unchanged", flush=True)
-    t0 = time.time(); done = 0; emb = None
+    c.commit()  # keep stamp/gone deletions out of any single file's rollback
+    t0 = time.time(); done = 0; emb = None; failed = []
     for rel in sorted(todo):
-        text = abspath(rel).read_text(encoding="utf-8", errors="replace")
-        if rel.startswith(HS): text = drop_observations(text)
-        if CRUMB and not rel.startswith(HS) and sum(1 for l in text.split("\n") if l.startswith("- ")) <= 20:
-            parts = [p for p in chunk_md(text, pathlib.Path(rel).stem) if p.strip()]
-        else:
-            parts = [p for p in chunk(text) if p.strip()]
-        if ROWS and not rel.startswith((HS, SESS)):
-            parts += table_rows(text, pathlib.Path(rel).stem)
-        if emb is None: emb = embedder(threads=int(os.environ.get("VV_THREADS", "4")))
-        drop(c, rel)
-        vecs = list(emb.embed(parts, batch_size=32))
-        for n, (t, v) in enumerate(zip(parts, vecs)):
-            cur = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)", (rel, n, t))
-            rid = cur.lastrowid
-            c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, t))
-            c.execute("INSERT INTO vec(rowid,embedding) VALUES(?,?)", (rid, vec_blob(v)))
-        c.execute("INSERT OR REPLACE INTO files VALUES(?,?)", (rel, disk[rel]))
-        c.commit(); done += 1
+        try:
+            text = abspath(rel).read_text(encoding="utf-8", errors="replace")
+            if rel.startswith(HS): text = drop_observations(text)
+            if CRUMB and not rel.startswith(HS) and sum(1 for l in text.split("\n") if l.startswith("- ")) <= 20:
+                parts = [p for p in chunk_md(text, pathlib.Path(rel).stem) if p.strip()]
+            else:
+                parts = [p for p in chunk(text) if p.strip()]
+            if ROWS and not rel.startswith((HS, SESS)):
+                parts += table_rows(text, pathlib.Path(rel).stem)
+            if emb is None: emb = embedder(threads=int(os.environ.get("VV_THREADS", "4")))
+            drop(c, rel)
+            vecs = list(emb.embed(parts, batch_size=32))
+            for n, (t, v) in enumerate(zip(parts, vecs)):
+                cur = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)", (rel, n, t))
+                rid = cur.lastrowid
+                c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, t))
+                c.execute("INSERT INTO vec(rowid,embedding) VALUES(?,?)", (rid, vec_blob(v)))
+            c.execute("INSERT OR REPLACE INTO files VALUES(?,?)", (rel, disk[rel]))
+            c.commit(); done += 1
+        except Exception as e:  # one bad note must not abort the whole vault
+            try: c.rollback()
+            except sqlite3.Error: pass
+            failed.append((rel, f"{type(e).__name__}: {e}"))
+            print(f"warning: skipping {rel}: {e}", flush=True)
+            continue
         if done % 5 == 0 or done == len(todo):
             print(f"  {done}/{len(todo)} files, {time.time()-t0:.0f}s", flush=True)
+    if failed:
+        print(f"warning: {len(failed)} file(s) failed to index: "
+              + ", ".join(f"{r} ({msg})" for r, msg in failed), flush=True)
     if todo: c.execute("INSERT INTO fts(fts) VALUES('optimize')")
     n_sup = rebuild_superseded(c)  # cache '## Changed' pairs so searching no longer LIKE-scans every chunk
     c.commit(); print(f"done ({n_sup} supersede pairs cached)", flush=True)
@@ -693,7 +709,9 @@ def request(req):
         raise ValueError("alts must be a list of strings")
     meta = {}
     hits = search(q, k, alts=alts, coll=coll, rerank=req.get("rerank"), meta=meta)
-    head = f"# confidence {meta['conf']:.2f}  gap {meta['gap']:.2f}\n" if CONF and hits else ""
+    if not hits:
+        return "No results.\n"
+    head = f"# confidence {meta['conf']:.2f}  gap {meta['gap']:.2f}\n" if CONF else ""
     return head + "".join(f"### {p} #{n}  ({s:.4f})\n{t[:chars].strip()}\n\n" for s, p, n, t in hits)
 
 
@@ -712,6 +730,7 @@ def mcp_env():
         "NEUROVAULT_DB": _abs(DB),
         "NEUROVAULT_COLLECTION": os.environ.get("VV_COLL") or collection_names()[0],
         "NEUROVAULT_ROOTS": ",".join(_abs(r) for r in VAULTS.values()),
+        "NEUROVAULT_VAULTS": ",".join(f"{pre}={_abs(r)}" for pre, r in VAULTS.items()),
         "NEUROVAULT_MODEL": MODEL,
         "NEUROVAULT_DIM": str(DIM),
     }
@@ -897,7 +916,12 @@ def main(argv=None):
             while (d := cl.recv(65536)): buf += d
             if buf.startswith(b"ERR "):
                 sys.stderr.write(buf.decode()); sys.exit(1)  # a daemon refusal is not "no socket": do not mask it
-            if buf: sys.stdout.write(buf.decode()); sys.exit(0)
+            text = buf.decode()
+            if not text.strip():
+                text = "No results.\n"  # old daemon / empty answer: zero hits, not "load the model here"
+            elif not text.endswith("\n"):
+                text += "\n"
+            sys.stdout.write(text); sys.exit(0)
         except (OSError, ValueError): pass
         try:
             for s, p, n, t in search(q, a.k, alts=a.alt, coll=coll):

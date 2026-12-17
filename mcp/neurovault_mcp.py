@@ -3,6 +3,7 @@
 
 Env: NEUROVAULT_SOCK (daemon unix socket), NEUROVAULT_DB (SQLite index, word-only fallback),
 NEUROVAULT_ROOTS (comma-separated vault folders `neurovault_read` may open),
+NEUROVAULT_VAULTS (comma-separated `prefix=root` vault map; index paths are `prefix + path`),
 NEUROVAULT_COLLECTION (default 'main'), NEUROVAULT_COLLECTIONS ('main=db,other=db'),
 NEUROVAULT_TIMEOUT (seconds, default 10). No LLM, no network.
 Doors are honest: the word-only fallback is used and labelled only when the daemon is
@@ -16,6 +17,23 @@ COLLECTIONS = dict(x.split("=", 1) for x in os.environ.get("NEUROVAULT_COLLECTIO
 COLL = os.environ.get("NEUROVAULT_COLLECTION") or next(iter(COLLECTIONS), "main")
 ROOTS = [os.path.realpath(os.path.expanduser(p.strip()))
          for p in (os.environ.get("NEUROVAULT_ROOTS") or os.environ.get("NEUROVAULT_VAULT") or "").split(",") if p.strip()]
+
+
+def _parse_vaults(raw):
+    """Ordered prefix -> realpath map from `prefix=root,prefix=root` (empty prefix: `=/abs/root`)."""
+    out = {}
+    for item in (raw or "").split(","):
+        if "=" not in item:
+            continue
+        pre, root = item.split("=", 1)
+        pre, root = pre.strip(), root.strip()
+        if not root:
+            continue
+        out[pre] = os.path.realpath(os.path.expanduser(root))
+    return out
+
+
+VAULTS = _parse_vaults(os.environ.get("NEUROVAULT_VAULTS", ""))
 def _env_float(name, default):
     try:
         value = float(os.environ.get(name) or default)
@@ -84,8 +102,13 @@ def _request(payload, timeout=None):
     text = buf.decode(errors="replace").strip()
     if text.startswith("ERR "):
         raise DaemonError(text[4:].strip() or "daemon returned an empty error")
+    op = payload.get("op") or "search"
     if not text:
+        if op == "search":
+            return "No results."
         raise DaemonError("daemon returned an empty reply")
+    if op == "search" and text == "No results.":
+        return "No results."
     return text
 
 
@@ -195,15 +218,23 @@ def do_read(args):
         return "error: invalid path", True
     if ".." in raw.replace("\\", "/").split("/"):
         return "error: path may not contain '..'", True
-    if not ROOTS:
+    if not ROOTS and not VAULTS:
         return ("error: no vault roots configured, so reading is disabled; "
-                "set NEUROVAULT_ROOTS (neurovault mcp-config prints it)"), True
+                "set NEUROVAULT_ROOTS or NEUROVAULT_VAULTS (neurovault mcp-config prints it)"), True
+    roots = ROOTS or list(dict.fromkeys(VAULTS.values()))
     if os.path.isabs(raw):
-        cands = [raw]
+        cands = [(raw, ROOTS or roots)]
     else:
-        cands = [os.path.join(root, raw.replace("\\", "/")) for root in ROOTS]
-    for real in (os.path.realpath(c) for c in cands):  # realpath = symlink escapes resolved
-        if not any(real == root or real.startswith(root + os.sep) for root in ROOTS):
+        rel = raw.replace("\\", "/")
+        matched = [(pre, root) for pre, root in VAULTS.items() if rel.startswith(pre)]
+        if matched:
+            pre, root = max(matched, key=lambda kv: len(kv[0]))
+            cands = [(os.path.join(root, rel[len(pre):]), [root])]
+        else:
+            cands = [(os.path.join(root, rel), roots) for root in roots]
+    for cand, allowed in cands:
+        real = os.path.realpath(cand)  # realpath = symlink escapes resolved
+        if not any(real == root or real.startswith(root + os.sep) for root in allowed):
             continue
         if not os.path.isfile(real):
             continue
@@ -212,7 +243,7 @@ def do_read(args):
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n...[truncated at {max_chars} chars; raise max_chars for more]"
         return text, False
-    return (f"error: no note {raw!r} under a configured vault root ({', '.join(ROOTS)}); "
+    return (f"error: no note {raw!r} under a configured vault root ({', '.join(roots)}); "
             "pass a path relative to a vault root, as printed in search results"), True
 
 

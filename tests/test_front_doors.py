@@ -63,6 +63,32 @@ class Doors(unittest.TestCase):
     def daemon(self, **kw):
         d = FakeDaemon(**kw); self._daemons = getattr(self, "_daemons", []) + [d]; return d
 
+    # ---------- hygiene ----------
+    def test_plugin_yaml_has_no_dead_rerank_keys(self):
+        import yaml
+        path = os.path.join(ROOT, "plugin/neurovault/plugin.yaml")
+        raw = open(path, "rb").read()
+        self.assertTrue(raw.endswith(b"\n"))
+        doc = yaml.safe_load(raw)
+        schema = doc["config_schema"]
+        self.assertNotIn("reranker", schema)
+        self.assertNotIn("rerank_n", schema)
+        for key in ("socket", "db", "collection", "top_k"):
+            self.assertIn(key, schema)
+
+    def test_eval_questions_uses_default_collection(self):
+        src = open(os.path.join(ROOT, "bench/eval_questions.py")).read()
+        self.assertNotIn('coll="main"', src)
+        self.assertIn("v.search(q, K)", src)
+
+    def test_facts_dropin_sets_weight(self):
+        path = os.path.join(ROOT, "tools/systemd/vaultvec-vsearch.facts.conf")
+        if not os.path.isfile(path):
+            self.skipTest("systemd drop-in absent (public export omits tools/systemd)")
+        lines = [x.strip() for x in open(path) if x.strip()]
+        self.assertEqual(lines[0], "[Service]")
+        self.assertIn("Environment=VV_WEIGHT_FACTS=0.4", lines)
+
     # ---------- plugin ----------
     def _with_env(self, **kv):
         """Set VV_* vars for the duration of a test (load() reads them at import time)."""
@@ -102,6 +128,22 @@ class Doors(unittest.TestCase):
         out = json.loads(m.handle_search({"query": "port", "collection": "nope"}))
         self.assertIn("daemon error", out["error"])
         self.assertIn("unknown collection", out["error"])
+
+    def test_plugin_empty_search_reply_is_no_results(self):
+        m = load("plugin/neurovault/__init__.py", "nvp_empty")
+        for reply in (b"", b"No results.", b"No results.\n"):
+            d = self.daemon(reply=reply)
+            m._state["get"] = lambda d=d: {"socket": d.path, "db": self.db}
+            out = m.handle_search({"query": "zzzz"})
+            self.assertEqual(out.strip(), "No results.", (reply, out))
+            self.assertNotIn("daemon error", out)
+
+    def test_plugin_empty_reply_to_non_search_op_errors(self):
+        m = load("plugin/neurovault/__init__.py", "nvp_empty_health")
+        d = self.daemon(reply=b"")
+        with self.assertRaises(m.DaemonError) as cm:
+            m._socket_request(d.path, {"op": "health"})
+        self.assertIn("empty reply", str(cm.exception))
 
     def test_plugin_fast_by_default_and_deep_on_request(self):
         m = load("plugin/neurovault/__init__.py", "nvp4")
@@ -248,6 +290,24 @@ class Doors(unittest.TestCase):
         self.assertTrue(text.startswith("error: daemon error:"), text)
         self.assertIn("daemon exploded", text)
 
+    def test_mcp_empty_search_reply_is_no_results(self):
+        m = load("mcp/neurovault_mcp.py", "nvm_empty")
+        for reply in (b"", b"No results.", b"No results.\n"):
+            d = self.daemon(reply=reply)
+            m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = d.path
+            text, err = m.do_search({"query": "zzzz"})
+            self.assertFalse(err, (reply, text))
+            self.assertEqual(text.strip(), "No results.", (reply, text))
+            self.assertNotIn("daemon error", text)
+
+    def test_mcp_empty_reply_to_non_search_op_errors(self):
+        m = load("mcp/neurovault_mcp.py", "nvm_empty_health")
+        d = self.daemon(reply=b"")
+        m.DB = self.db; m.COLLECTIONS = {}; m.SOCK = d.path
+        with self.assertRaises(m.DaemonError) as cm:
+            m._request({"op": "health"})
+        self.assertIn("empty reply", str(cm.exception))
+
     def test_mcp_fast_deep_and_chars(self):
         m = load("mcp/neurovault_mcp.py", "nvm4")
         d = self.daemon(echo=True)
@@ -275,6 +335,38 @@ class Doors(unittest.TestCase):
         text, err = m.do_health({})
         self.assertFalse(err)
         self.assertIn("daemon error: unknown op", json.loads(text)["daemon_error"])
+
+    def test_mcp_read_resolves_prefixed_vault_paths(self):
+        """Prefixed index paths (agent/...) must read from the mapped agent vault."""
+        notes = os.path.join(self.d, "notes"); agent = os.path.join(self.d, "agent")
+        os.makedirs(os.path.join(notes, "Folder")); os.makedirs(os.path.join(agent, "Memories"))
+        with open(os.path.join(notes, "Folder", "Note.md"), "w") as f: f.write("root note")
+        with open(os.path.join(agent, "Memories", "AgentNote.md"), "w") as f: f.write("agent note")
+        outside = os.path.join(self.d, "secret.md")
+        with open(outside, "w") as f: f.write("secret")
+        os.symlink(outside, os.path.join(agent, "evil.md"))
+        vv = f"={os.path.realpath(notes)},agent/={os.path.realpath(agent)}"
+        saved = {k: os.environ.get(k) for k in ("NEUROVAULT_VAULTS", "NEUROVAULT_ROOTS", "VV_VAULTS", "VV_DB")}
+        os.environ["NEUROVAULT_VAULTS"] = vv
+        os.environ.pop("NEUROVAULT_ROOTS", None)
+        try:
+            m = load("mcp/neurovault_mcp.py", "nvm_prefixed")
+            m.ROOTS = [os.path.realpath(notes), os.path.realpath(agent)]
+            self.assertEqual(m.do_read({"path": "agent/Memories/AgentNote.md"}), ("agent note", False))
+            self.assertEqual(m.do_read({"path": "Folder/Note.md"}), ("root note", False))
+            self.assertTrue(m.do_read({"path": "agent/evil.md"})[0].startswith("error: no note"))
+            self.assertTrue(m.do_read({"path": "agent/../secret.md"})[0].startswith("error: path may not contain"))
+            self.assertTrue(m.do_read({"path": outside})[0].startswith("error: no note"))
+            # mcp_env must export the same prefix=root mapping to MCP clients.
+            os.environ["VV_VAULTS"] = vv
+            os.environ["VV_DB"] = self.db
+            v = load("neurovault/vaultvec.py", "vv_env_prefixed")
+            exported = v.mcp_env()["NEUROVAULT_VAULTS"]
+            self.assertEqual(exported, f"={os.path.abspath(notes)},agent/={os.path.abspath(agent)}")
+        finally:
+            for k, val in saved.items():
+                if val is None: os.environ.pop(k, None)
+                else: os.environ[k] = val
 
     def test_read_containment(self):
         m = load("mcp/neurovault_mcp.py", "nvm6")
@@ -500,6 +592,60 @@ class Doors(unittest.TestCase):
             self.assertEqual(len(calls), 1)
         finally:
             sf.PAGE = old_page
+
+    def test_sync_skips_malformed_bank_items(self):
+        """Malformed bank rows (missing id/type/text) are skipped and counted, not KeyError."""
+        db = os.path.join(self.d, "malformed.db")
+        self._with_env(VV_DB=db, VV_HOME=self.d, VV_DIM="384")
+        v = load("neurovault/vaultvec.py", "nv_malformed")
+        sf = load("tools/sync_facts.py", "nvs_malformed")
+        sf.v = v; sf.DB = db; sf.STATE = db + ".sync.json"
+        facts = [
+            {"id": "good", "fact_type": "world", "text": "a valid fact"},
+            {"fact_type": "world", "text": "missing id"},
+            {"id": "bad-type", "text": "missing fact type"},
+            {"id": "bad-text", "fact_type": "world"},
+        ]
+        sf.dump_facts = lambda: facts
+
+        class Fake:
+            def embed(self, texts, **kw):
+                return ([0.0] * v.DIM for _ in texts)
+
+        sf.v.embedder = lambda **kw: Fake()
+        sf.main()
+
+        with open(sf.STATE) as fh:
+            stats = json.load(fh)
+        self.assertEqual(stats["skipped_malformed"], 3)
+        c = sqlite3.connect(db)
+        rows = c.execute("SELECT path, text FROM chunks WHERE path LIKE ?", (sf.PATH + "/%",)).fetchall()
+        c.close()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], "[world] a valid fact")
+
+        # The main loop (existing factmap, so seeding is bypassed) must skip them too.
+        db2 = os.path.join(self.d, "malformed-main.db")
+        sf2 = load("tools/sync_facts.py", "nvs_malformed_main")
+        sf2.v = v; sf2.DB = db2; sf2.STATE = db2 + ".sync.json"
+        c = v.con(db2)
+        c.execute("CREATE TABLE factmap(fid TEXT PRIMARY KEY, chunk_id INTEGER, th TEXT)")
+        rid = c.execute("INSERT INTO chunks(path,n,text) VALUES(?,?,?)",
+                        ("HINDSIGHT/facts/world/2026-01-01", 0, "[world] old fact")).lastrowid
+        c.execute("INSERT INTO fts(rowid,text) VALUES(?,?)", (rid, "[world] old fact"))
+        c.execute("INSERT INTO vec(rowid,embedding) VALUES(?,?)", (rid, v.vec_blob([0.0] * v.DIM)))
+        c.execute("INSERT INTO factmap VALUES('old',?,?)", (rid, "x"))
+        c.commit(); c.close()
+        sf2.dump_facts = lambda: facts
+        sf2.v.embedder = lambda **kw: Fake()
+        sf2.main()
+        with open(sf2.STATE) as fh:
+            stats2 = json.load(fh)
+        self.assertEqual(stats2["skipped_malformed"], 3)
+        c = sqlite3.connect(db2)
+        self.assertIn("[world] a valid fact",
+                      [r[0] for r in c.execute("SELECT text FROM chunks").fetchall()])
+        c.close()
 
     def test_sync_creates_fresh_db_parent(self):
         """A fresh nested VV_FACT_DB must have its parent created before the writer lock."""
