@@ -49,7 +49,7 @@ The router admin password is kept in the safe.
 The first run downloads the embedding model once. After that nothing leaves your machine.
 
 Use your existing notes instead: `NV_VAULT=~/Notes sh install.sh`.
-Commands: `neurovault index | search "question" [-k N] | serve | stats`.
+Commands: `neurovault index | search "question" [-k N] | serve | stats | health | mcp-config <harness>`.
 Re-run `index` after editing notes; unchanged files are skipped.
 
 ## How it works
@@ -146,8 +146,7 @@ You do not have to trust the chart. Use the installed interpreter, which has the
 PY=~/.neurovault/venv/bin/python
 ```
 
-**Unit tests** (plugin fallback, MCP protocol, fact-sync guard, plus engine: chunking, daemon
-protocol, supersede demotion, mass-delete guard, title boost):
+**Unit tests** (plugin fallback, zero-config socket and collection routing, MCP protocol, fact-sync guard and paging, plus engine: chunking, daemon protocol and shutdown, supersede demotion, mass-delete guard, title boost, confidence and ranking knobs):
 
 ```bash
 $PY -m unittest discover tests
@@ -186,7 +185,7 @@ The third set is the honest one for vocabulary gaps: 72 questions whose wording 
 own nouns and verbs ("what make is the appliance holding all my files" → the Synology DS923 note), asked
 against 4,000 machine-generated notes that use the *same* domain vocabulary. Current score: **49/72 recall@5**
 (easy 27/32, hard 29/31 on that corpus; these drop only from the distractors). `--assert` pins
-25/27/47 + update 4/4, so a regression fails CI; `.github/workflows/bench.yml` runs all three sets on a clean
+25/27/47 + update 4/4, so a regression fails CI; `.github/workflows/bench.yml` runs the unit tests and all four benchmark sets (easy, hard, para, Dutch/French) on a clean
 `uv` runner.
 
 The Dutch/French set is the same idea in two languages: 20 fictional Dutch/French notes and 30 questions,
@@ -239,9 +238,9 @@ answer `degraded: word-only (daemon unreachable: ...)`, so the reader knows the 
 daemon answers `ERR`, times out or drops the connection, that is reported as an **error** — the fallback
 never hides a broken daemon.
 
-**Hermes:** `install.sh` copies `plugin/neurovault/` into `~/.hermes/plugins` only if no other
-`vault_search` tool is installed (`NV_PLUGIN=1` forces it, `NV_NO_PLUGIN=1` skips it), so you never end up
-with two overlapping search tools.
+**Hermes:** `install.sh` copies `plugin/neurovault/` into `~/.hermes/plugins` only if no other plugin
+already provides the `neurovault_search` tool (`NV_PLUGIN=1` forces it, `NV_NO_PLUGIN=1` skips it), so you never end up
+with two overlapping search tools. When the `hermes` CLI is available it also writes the plugin's `socket`, `db` and `collection` settings. With no explicit plugin settings, the tool reads `NEUROVAULT_SOCK`/`VV_SOCK` and `NEUROVAULT_DB`/`VV_DB`, then falls back to `~/.neurovault/index.db.sock` and `~/.neurovault/index.db` when they exist. Its degraded word-only fallback resolves collections from `NEUROVAULT_COLLECTIONS`/`VV_COLLECTIONS` and returns an error for an unknown collection instead of answering from the main index.
 
 **Any MCP client** (Claude, opencode, codex, pi, ...). Stdlib-only server, nothing to install; paths must be
 absolute. `neurovault mcp-config <harness>` prints a ready snippet with this machine's paths:
@@ -270,7 +269,7 @@ machine; if it does not work, run `neurovault serve` yourself. Without the daemo
 answer, keyword-only, labelled as degraded.
 
 One daemon per socket: `serve` takes a lock on `<socket>.lock` and refuses to start when another daemon already
-answers, so a stray `serve` can never steal the live socket (a stale socket from a crash is replaced). It handles
+answers, so a stray `serve` can never steal the live socket (a stale socket from a crash is replaced). A clean stop (SIGTERM/SIGINT) removes the socket, and the accept loop keeps ticking so shutdown is honoured even if the signal lands on a worker thread. It handles
 requests on a small worker pool (`VV_WORKERS`, 4), each worker with its own read-only database connection, so a
 slow reranked query does not queue the others; if a request did wait in the queue, its answer ends with
 `(queued N ms before this search)`. The socket is `0600` unless you set `VV_SOCK_MODE=660` for a shared group.
@@ -283,8 +282,7 @@ Each answer with hits starts with a confidence line so a caller can decide wheth
 ...
 ```
 
-`confidence` is the best fused score among the returned hits divided by the best a perfect agreement
-of the keyword and vector lists could reach (0–1, so it is comparable across k and pool sizes); `gap`
+`confidence` is the best fused score among the returned hits divided by the best reachable score from the lists that actually returned hits (0–1, so it is comparable across k and pool sizes). A query answered by only one half (for example no keyword match) is normalised against that one list, so a single-half rank-1 hit can reach 1.0. `gap`
 is the relative distance between the two best fused scores. The reranker may reorder the hits, but it
 does not change either value. Treat them as an escalation trigger, not a verdict. On the author's
 172 questions the top hit is wrong for 39% of them overall; a cutoff at `confidence < 0.5` flags 33% of
@@ -330,7 +328,7 @@ preset: it rewrites the wrapper and the unit, rebuilds the index, and restarts t
 `VV_MODEL`/`VV_DIM` by hand instead, update both the wrapper and the daemon unit, run `neurovault index`,
 and restart the daemon — it refuses (instead of mis-searching) when the index no longer matches.
 
-Never indexed: `Credentials/`, `.obsidian/`, `.git/`, `.trash/`, `_tools/`.
+Never indexed: `Credentials/`, `.obsidian/`, `.git/`, `.trash/`, `_tools/`, `.neurovault/`.
 Safety guard: if more than 20 files and over 20% of the indexed files vanish at once (wrong path,
 unmounted drive), `neurovault index` stops instead of wiping the index. `VV_FORCE=1` overrides it.
 
@@ -359,8 +357,8 @@ sync (no re-embedding: 42.8k facts in 6.7 s on the author's mirror, then back to
 | `mcp/neurovault_mcp.py` | MCP server |
 | `tools/sync_facts.py` | Optional fact mirror |
 | `bench/`, `bench/public/` | Public benchmark, distractor generator, paraphrase set, Dutch/French set, chart generator |
-| `tests/` | Unit tests: front doors + engine (chunking, supersede, mass-delete guard, title boost, daemon) |
-| `.github/workflows/bench.yml` | CI: unit tests + easy/hard/para with thresholds |
+| `tests/` | Unit tests: front doors (plugin, MCP, fact sync) + engine (chunking, supersede, mass-delete guard, title boost, daemon, ranking knobs) |
+| `.github/workflows/bench.yml` | CI: unit tests + easy/hard/para/Dutch-French with thresholds |
 
 ## Contributing
 
