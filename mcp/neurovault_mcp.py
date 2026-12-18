@@ -9,10 +9,12 @@ NEUROVAULT_TIMEOUT (seconds, default 10). No LLM, no network.
 Doors are honest: the word-only fallback is used and labelled only when the daemon is
 unreachable; daemon errors (ERR replies, timeouts) come back as tool errors.
 """
-import errno, json, os, pathlib, re, socket, sqlite3, sys, time
+import datetime, errno, json, os, pathlib, re, socket, sqlite3, sys, threading, time
 
 SOCK = os.environ.get("NEUROVAULT_SOCK", "")
 DB = os.environ.get("NEUROVAULT_DB", "")
+QUERY_LOG = os.environ.get("NEUROVAULT_QUERY_LOG", "")  # opt-in local read log; never network
+_QLOG_LOCK = threading.Lock()
 COLLECTIONS = dict(x.split("=", 1) for x in os.environ.get("NEUROVAULT_COLLECTIONS", "").split(",") if "=" in x)
 COLL = os.environ.get("NEUROVAULT_COLLECTION") or next(iter(COLLECTIONS), "main")
 ROOTS = [os.path.realpath(os.path.expanduser(p.strip()))
@@ -63,6 +65,28 @@ class Unreachable(Exception):
 
 class DaemonError(Exception):
     """The daemon answered badly or too slowly: surface it, do not hide it behind FTS."""
+
+
+def _log_read(path):
+    """Append one JSON line for a successful note read when NEUROVAULT_QUERY_LOG is set.
+    Best effort: a logging failure never fails the read itself."""
+    if not QUERY_LOG:
+        return
+    try:
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        line = (json.dumps({"ts": ts, "op": "read", "path": path}, ensure_ascii=False) + "\n").encode("utf-8")
+        with _QLOG_LOCK:
+            fd = os.open(QUERY_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                try: os.fchmod(fd, 0o600)
+                except OSError: pass
+                view = memoryview(line)
+                while view:
+                    view = view[os.write(fd, view):]
+            finally:
+                os.close(fd)
+    except Exception:
+        pass
 
 
 def collection_db(coll):
@@ -242,6 +266,7 @@ def do_read(args):
             text = f.read(max_chars + 1)  # never load a multi-MB note just to truncate it
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n...[truncated at {max_chars} chars; raise max_chars for more]"
+        _log_read(raw)
         return text, False
     return (f"error: no note {raw!r} under a configured vault root ({', '.join(roots)}); "
             "pass a path relative to a vault root, as printed in search results"), True

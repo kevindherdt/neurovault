@@ -284,13 +284,13 @@ Each answer with hits starts with a confidence line so a caller can decide wheth
 
 `confidence` is the best fused score among the returned hits divided by the best reachable score from the lists that actually returned hits (0–1, so it is comparable across k and pool sizes). A query answered by only one half (for example no keyword match) is normalised against that one list, so a single-half rank-1 hit can reach 1.0. `gap`
 is the relative distance between the two best fused scores. The reranker may reorder the hits, but it
-does not change either value. Treat them as an escalation trigger, not a verdict. On the author's
-172 questions the top hit is wrong for 39% of them overall; a cutoff at `confidence < 0.5` flags 33% of
-all queries and catches 46% of those failures, with 54% of the flagged set wrong. `confidence < 0.4`
-flags 11% and is wrong 74% of the time — that is the band worth a slower second pass (reranker,
-rewrite, or asking). With the reranker on, the same cutoffs hold (33% flagged, 51% wrong; 11% flagged,
-68% wrong), so the signal is not a no-reranker artifact. A small `gap` (under 0.1) is a near-tie and
-only nudges the odds (51% wrong vs 39% overall), so it is a weaker trigger than `confidence`.
+does not change either value. Treat them as an escalation trigger, not a verdict, and re-measure on
+your own index: the cutoffs drift as the index grows. On the author's 172 questions (2026-12-18,
+~71k chunks, many of them short mirrored facts) the top hit is wrong for 40% of them; `confidence < 0.4`
+flags 30% of queries with 56% of the flagged set wrong (52% with the reranker on), and `confidence < 0.5`
+flags two thirds of all queries. On the smaller index a week earlier the same cutoffs flagged 11% and
+33% (74% and 54% wrong), so the signal has weakened (likely the many short, near-equal fact chunks added since). A small
+`gap` (under 0.1) is a near-tie and barely moves the odds (43% wrong vs 40% overall).
 `VV_CONF=0` hides the line; `python bench/conf_probe.py <index.db>` prints the same table for your
 notes (set `VV_RERANKER` to calibrate that mode too).
 
@@ -304,11 +304,14 @@ Everything is an environment variable. Defaults are sensible; the `neurovault` c
 | `VV_DB` | `~/.neurovault/index.db` (set by the installer) | The index file |
 | `VV_RERANKER` | off | Cross-encoder model, e.g. `jinaai/jina-reranker-v1-turbo-en` |
 | `VV_RERANK_N` | `10` | How many top hits the reranker re-reads |
+| `VV_RERANK_CHARS` | `0` (off) | Send the reranker at most this many characters per hit, chosen around the query words (with the chunk's first line kept as a title/breadcrumb); `0` sends the full chunk text. Only the reranker input changes, never the returned hits |
 | `VV_MODE` | `hybrid` | `fts` or `vec` switches one half off (for experiments) |
 | `VV_MODEL`, `VV_DIM` | `BAAI/bge-small-en-v1.5`, `384` | Embedding model. `neurovault index` rebuilds automatically when the model changes; a mismatched index is refused for search, and the daemon must be restarted to use the new model |
 | `VV_CHUNK`, `VV_OVERLAP` | `1000`, `200` | Chunk size in characters |
 | `VV_RRF_K` | `8` | Rank-fusion constant; lower favours the top of each list |
 | `VV_WEIGHT_HS`, `VV_WEIGHT_SESS`, `VV_WEIGHT_FACTS` | `0.6`, `0.85`, `1.0` | Ranking weight for machine-written folders |
+| `VV_W_FTS`, `VV_W_VEC` | `1.0`, `1.0` | Per-list fusion weights for the keyword (BM25) and vector result lists; `0` drops a list from the fused score |
+| `VV_WEIGHT_FACTS_FTS`, `VV_WEIGHT_FACTS_VEC` | `VV_WEIGHT_FACTS` | Per-list ranking weight for mirrored fact chunks (`HINDSIGHT/facts`), multiplied by `VV_FACT_WEIGHTS` per fact type. All four per-list weights must be finite and non-negative |
 | `VV_STOP` | off | Drop filler words from the keyword half |
 | `VV_FIELD` | on | Score notes whose title/path contains the question's words higher (`VV_FIELD=0` turns it off) |
 | `VV_SKIP` | off | Extra private folders to never index, comma-separated (`VV_SKIP="Private/,Work/hr/"`) |
@@ -319,6 +322,9 @@ Everything is an environment variable. Defaults are sensible; the `neurovault` c
 | `VV_FACT_WEIGHTS` | off | Per-fact-type multipliers, `observation=0.25,experience=0.5` (measured: loses hits, observations carry answers) |
 | `VV_PATHCAP` | `0` (off) | Keep at most N chunks of one note in the top-k; mirror facts are exempt (measured: −1 without reranker, flat with it) |
 | `VV_CRUMB`, `VV_ROWS` | `0`, `1` | Heading-aware chunks with breadcrumbs instead of fixed-size ones (needs a full re-chunk; measured: worse on hard table questions) and one extra chunk per table row (`column: value` pairs) |
+| `VV_QUERY_LOG` | off (unset) | Opt-in **local-only** JSONL log of daemon `search` requests (one line per answered search, with `ts`, `coll`, `q`, `k`, `rerank`, `conf`, `gap`, `ms`, `paths`). Off by default; nothing is written when unset, and the file is created mode `0600` with no implicit parent directories. Never sent anywhere |
+| `VV_QUERY_LOG_MAX` | `5000000` | Rotation size in bytes for `VV_QUERY_LOG` (rotates to `<path>.1` before the next append; local-only, only used when `VV_QUERY_LOG` is set) |
+| `NEUROVAULT_QUERY_LOG` | off (unset) | Opt-in **local-only** JSONL log of successful MCP `neurovault_read` calls (one line with `ts`, `op: "read"`, `path`). Off by default; passed automatically by `neurovault mcp-config` only when `VV_QUERY_LOG` is set. Never sent anywhere |
 
 `install.sh` honours `NV_PREFIX`, `NV_VAULT`, `NV_BIN`, `NV_HERMES_HOME`, `NV_NO_SYSTEMD=1`, `NV_NO_PLUGIN=1`, `NV_PLUGIN=1`
 and `NV_PRESET=default|multilingual`. The preset chooses the embedding model written into the `neurovault`
@@ -335,16 +341,37 @@ unmounted drive), `neurovault index` stops instead of wiping the index. `VV_FORC
 ## Optional: fact mirror
 
 If a memory service writes short facts about you, `tools/sync_facts.py` mirrors them into the same index so
-one search covers both your notes and those facts (run it from a timer, e.g. hourly). It speaks to
-[Hindsight](https://github.com/vectorize-io/hindsight) (`HS_API_URL`, `HS_BANK`). It refuses to run if the
-API reply looks truncated, so a flaky response cannot erase your mirrored facts. It writes vectors into the
-same index, so its `VV_MODEL`/`VV_DIM` must match the index — update its unit too after a preset switch, or
-it refuses (safe failure, visible in the journal). Switching model rebuilds the mirror on the next sync.
+one search covers both your notes and those facts (run it from a timer, e.g. hourly). Choose the source with
+`--source hindsight|honcho` or `NV_FACT_SOURCE` (default `hindsight`, so existing Hindsight timers keep
+working unchanged). A fact source of `none` simply means not running the sync. The mirror speaks to
+[Hindsight](https://github.com/vectorize-io/hindsight) (`HS_API_URL`, `HS_BANK`) or
+[Honcho](https://github.com/plastic-labs/honcho):
 
-Each mirrored fact carries its type and date in its citation path — `HINDSIGHT/facts/observation/2026-12-09`,
-`…/experience/…`, `…/world/…` — and its text starts with `[type]`, so a hit tells you what kind of memory
-it is and when it was written. Facts already in an older index are re-pathed in place by the next
-sync (no re-embedding: 42.8k facts in 6.7 s on the author's mirror, then back to seconds).
+| Variable | Default | What it does |
+|---|---|---|
+| `NV_FACT_SOURCE` | `hindsight` | Which adapter to run: `hindsight` or `honcho` |
+| `HONCHO_URL` | `http://127.0.0.1:8000` | Honcho API base URL |
+| `HONCHO_WORKSPACE` | — (required for Honcho) | Workspace whose conclusions are mirrored |
+| `HONCHO_API_KEY` | unset | Optional bearer token; the `Authorization` header is sent only when set |
+| `HONCHO_MIN_CHARS` | `30` | Skip Honcho conclusions shorter than this (counted in the sync state) |
+| `HONCHO_INCLUDE_PEERS`, `HONCHO_EXCLUDE_PEERS` | unset | Comma-separated peer ids; keep only conclusions whose session includes a listed peer / drop sessions with any excluded peer (exclude wins; conclusions without a session are dropped when include is set) |
+
+Honcho conclusions repeated by several observers in the same session with the same whitespace-normalised
+content collapse into one fact (earliest `created_at`, union of `source_ids`), and peer routing fetches each
+session's peers once. It refuses to run if the API reply looks truncated, so a flaky response cannot erase
+your mirrored facts; its guard, updates, deletions and orphan sweep are scoped per source, so one provider
+never touches the other's chunks. It writes vectors into the same index, so its `VV_MODEL`/`VV_DIM` must
+match the index — update its unit too after a preset switch, or it refuses (safe failure, visible in the
+journal). Switching model rebuilds the mirror on the next sync.
+
+Each mirrored fact carries its type and date in its citation path and its text starts with `[type]`, so a
+hit tells you what kind of memory it is and when it was written. Hindsight keeps the legacy layout
+`HINDSIGHT/facts/observation/2026-12-09` (`…/experience/…`, `…/world/…`); provider-neutral sources use
+`FACTS/<source>/<type>/<YYYY-MM-DD>`, e.g. Honcho's `FACTS/honcho/explicit/2026-12-18`. Facts already in an
+older index are re-pathed in place by the next sync (no re-embedding: 42.8k facts in 6.7 s on the author's
+mirror, then back to seconds). To delete every mirrored chunk and bookkeeping row of one source under the
+writer lock (no API call), run `tools/sync_facts.py --drop hindsight` or `--drop honcho`; it prints the
+number of chunks removed and leaves the other source untouched.
 
 ## Repository map
 

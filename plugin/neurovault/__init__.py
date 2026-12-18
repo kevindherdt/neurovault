@@ -35,7 +35,7 @@ SEARCH_SCHEMA: dict[str, Any] = {
     "description": (
         "Search the user's long-term memory vault by meaning AND keywords: plain-Markdown notes "
         "(decisions, runbooks, past chats, wiki) indexed locally, plus optional short fact notes "
-        "written by a note-writer backend (e.g. Hindsight) mirrored in hourly. Use for questions "
+        "from a memory provider such as Hindsight or Honcho, mirrored hourly. Use for questions "
         "about past work — what was decided, how something works, exact ids/versions/paths — phrased "
         "the way a human would ask. depth='fast' (default) usually answers in ~0.1-0.3 s; depth='deep' adds a "
         "cross-encoder rerank (~1-3 s, often a little more accurate). Returns excerpts with note "

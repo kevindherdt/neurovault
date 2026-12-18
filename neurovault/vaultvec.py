@@ -33,17 +33,44 @@ _EMB = None
 _EMB_LOCK = threading.Lock()
 WEIGHT_HS = float(os.environ.get("VV_WEIGHT_HS", "0.6"))  # 0 = leave the Hindsight export out
 WEIGHT_SESS = float(os.environ.get("VV_WEIGHT_SESS", "0.85"))
-WEIGHT_FACTS = float(os.environ.get("VV_WEIGHT_FACTS", "1.0"))  # Hindsight mirror chunks (path HINDSIGHT/facts)
+WEIGHT_FACTS = float(os.environ.get("VV_WEIGHT_FACTS", "1.0"))  # mirrored fact chunks (HINDSIGHT/facts or FACTS/<source>/...)
+
+
+def _rank_weight(name, default):
+    """Read a non-negative finite ranking weight; bad values fail at import, naming the variable."""
+    raw = os.environ.get(name)
+    if raw is None:
+        v = default
+    else:
+        try:
+            v = float(raw)
+        except ValueError:
+            raise SystemExit(f"{name}={raw!r} must be a non-negative finite number")
+    if not math.isfinite(v) or v < 0:
+        raise SystemExit(f"{name}={raw!r} must be a non-negative finite number" if raw is not None
+                         else f"{name} defaults to {v!r}, not a non-negative finite number")
+    return v
+
+
+# Per-list RRF multipliers (keyword/BM25 vs vector) and per-list fact weights (defaulting to
+# VV_WEIGHT_FACTS). All four are read at import and must be finite and non-negative.
+W_FTS = _rank_weight("VV_W_FTS", 1.0)
+W_VEC = _rank_weight("VV_W_VEC", 1.0)
+WEIGHT_FACTS_FTS = _rank_weight("VV_WEIGHT_FACTS_FTS", WEIGHT_FACTS)
+WEIGHT_FACTS_VEC = _rank_weight("VV_WEIGHT_FACTS_VEC", WEIGHT_FACTS)
 RRF_K = float(os.environ.get("VV_RRF_K", "8"))
 HALF_LIFE = float(os.environ.get("VV_HALF_LIFE", "0"))
 RERANK_MODEL = os.environ.get("VV_RERANKER", "")  # e.g. jinaai/jina-reranker-v1-turbo-en
 RERANK_N = int(os.environ.get("VV_RERANK_N", "10"))
+RERANK_CHARS = int(os.environ.get("VV_RERANK_CHARS", "0"))  # 0 = send full chunk text to the reranker
 _RERANKER = None
 _RERANK_LOCK = threading.Lock()
 FLOOR = float(os.environ.get("VV_FLOOR", "0.5"))
 WORKERS = max(1, int(os.environ.get("VV_WORKERS", "4")))  # daemon search threads (per-thread DB connections)
 QUEUE_NOTICE_MS = float(os.environ.get("VV_QUEUE_NOTICE_MS", "25"))  # report a request that sat in the queue this long
-FACT_PATH = "HINDSIGHT/facts"  # Hindsight mirror chunks; one fact per chunk, text starts "[<type>] ..."
+FACT_PATH = "HINDSIGHT/facts"  # legacy Hindsight mirror prefix; keep for backward compatibility
+# Fact-chunk path prefixes: legacy Hindsight mirrors plus provider-neutral FACTS/<source>/...
+FACT_PREFIXES = ("HINDSIGHT/facts", "FACTS/")
 # Query-side instruction for the embedder (bge-small recommends one). QPREFIX_WORDS > 0 applies it only to
 # short questions; the keyword half and the reranker always see the raw question.
 QPREFIX = os.environ.get("VV_QPREFIX", "")
@@ -61,6 +88,54 @@ for _p in os.environ.get("VV_FACT_WEIGHTS", "").split(","):
             FACT_TYPE_W[_k.strip().lower()] = _w
 PATHCAP = max(0, int(os.environ.get("VV_PATHCAP", "0")))  # max chunks of one note in the top-k (0 = no cap)
 CONF = os.environ.get("VV_CONF", "1") != "0"  # confidence line in daemon search replies
+QUERY_LOG = os.environ.get("VV_QUERY_LOG", "")  # opt-in local JSONL log; never network
+try: QUERY_LOG_MAX = int(os.environ.get("VV_QUERY_LOG_MAX", "5000000"))
+except ValueError: QUERY_LOG_MAX = 5000000
+_QLOG_LOCK = threading.Lock()  # serialise appends across daemon workers
+_QLOG_WARNED = set()  # paths already warned about (e.g. missing parent directory)
+
+
+def _iso_utc():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _append_query_log(entry):
+    """Append one JSON line to VV_QUERY_LOG (0600, rotated to <path>.1 past VV_QUERY_LOG_MAX).
+    Never raises: logging failures must not turn a search into an ERR reply, and parent
+    directories are never created implicitly (warn once and skip instead)."""
+    if not QUERY_LOG:
+        return
+    try:
+        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        with _QLOG_LOCK:
+            parent = os.path.dirname(QUERY_LOG)
+            if parent and not os.path.isdir(parent):
+                if QUERY_LOG not in _QLOG_WARNED:
+                    _QLOG_WARNED.add(QUERY_LOG)
+                    print(f"warning: query log disabled: parent directory does not exist: {parent}",
+                          file=sys.stderr, flush=True)
+                return
+            try:
+                if os.path.isfile(QUERY_LOG) and os.path.getsize(QUERY_LOG) > QUERY_LOG_MAX:
+                    os.replace(QUERY_LOG, QUERY_LOG + ".1")  # atomically replaces an older .1
+            except OSError:
+                pass
+            fd = os.open(QUERY_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                try: os.fchmod(fd, 0o600)  # ignore a restrictive umask
+                except OSError: pass
+                view = memoryview(line)
+                while view:
+                    view = view[os.write(fd, view):]
+            finally:
+                os.close(fd)
+    except Exception as e:
+        if QUERY_LOG not in _QLOG_WARNED:
+            _QLOG_WARNED.add(QUERY_LOG)
+            try:
+                print(f"warning: query log disabled: {e}", file=sys.stderr, flush=True)
+            except Exception:
+                pass
 
 
 def qprefix(q):
@@ -70,12 +145,24 @@ def qprefix(q):
     return QPREFIX + q if QPREFIX_WORDS <= 0 or len(q.split()) <= QPREFIX_WORDS else q
 
 
+def is_fact(path):
+    """True for a mirrored fact chunk: legacy HINDSIGHT/facts[/...] or provider-neutral FACTS/..."""
+    for pre in FACT_PREFIXES:
+        if path == pre or path.startswith(pre if pre.endswith("/") else pre + "/"):
+            return True
+    return False
+
+
 def fact_type(path, text):
-    """Fact kind of a Hindsight mirror chunk: from the path segment when the new citation paths are
-    in place (HINDSIGHT/facts/<type>/<date>), else from the "[type]" text header."""
+    """Fact kind of a mirrored fact chunk: from the citation path (HINDSIGHT/facts/<type>/<date>
+    or FACTS/<source>/<type>/<date>), else from the "[type]" text header."""
     if path.startswith(FACT_PATH + "/"):
         seg = path[len(FACT_PATH) + 1:].split("/")[0].lower()
         if seg: return seg
+    elif path.startswith("FACTS/"):
+        parts = path[len("FACTS/"):].split("/")
+        if len(parts) >= 2 and parts[1]:
+            return parts[1].lower()
     m = re.match(r"\[([a-z_]+)\]", text)
     return m.group(1).lower() if m else ""
 DEFAULT_SKIP = ("Credentials/", ".obsidian/", ".neurovault/", ".git/", ".trash/", "_tools/")
@@ -154,9 +241,12 @@ def health(coll=None, daemon=True):
             "model": MODEL,
             "dim": DIM,
             "chunk_chars": CHUNK,
-            "weights": {"facts": WEIGHT_FACTS, "hindsight": WEIGHT_HS, "sessions": WEIGHT_SESS},
+            "weights": {"facts": WEIGHT_FACTS, "hindsight": WEIGHT_HS, "sessions": WEIGHT_SESS,
+                        "fts": W_FTS, "vec": W_VEC, "w_fts": W_FTS, "w_vec": W_VEC,
+                        "facts_fts": WEIGHT_FACTS_FTS, "facts_vec": WEIGHT_FACTS_VEC},
             "rrf_k": RRF_K,
-            "rerank": {"on": bool(RERANK_MODEL), "model": RERANK_MODEL or None, "n": RERANK_N},
+            "rerank": {"on": bool(RERANK_MODEL), "model": RERANK_MODEL or None, "n": RERANK_N,
+                       "chars": RERANK_CHARS},
             "daemon": bool(daemon),
         }
     finally:
@@ -486,12 +576,12 @@ def _rank(c, q, pool):
         title_pats = [re.compile(rf"(?<![\w]){re.escape(w.lower())}(?:s|es|ed|ing|ment)?(?![\w])")
                       for w in words if len(w) > 3]
     fq = " OR ".join('"%s"' % w.replace('"', "") for w in words if len(w) > 2)
-    lists = []
+    lists = []  # (kind, ranked ids, list weight, fact weight)
     vrank = {}
     mode = os.environ.get("VV_MODE", "hybrid")  # hybrid | fts | vec  (ablation / debugging)
     if fq and mode != "vec":
         fl = [r[0] for r in c.execute("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts) LIMIT ?", (fq, pool))]
-        if fl: lists.append(fl)
+        if fl: lists.append(("fts", fl, W_FTS, WEIGHT_FACTS_FTS))
     global _EMB
     if mode != "fts":
       if _EMB is None:
@@ -500,21 +590,29 @@ def _rank(c, q, pool):
       qe = qprefix(q)
       v = next(iter(_EMB.embed([qe])))
       vl = [r[0] for r in c.execute("SELECT rowid FROM vec WHERE embedding MATCH ? AND k=? ORDER BY distance", (vec_blob(v), pool))]
-      if vl: lists.append(vl)
+      if vl: lists.append(("vec", vl, W_VEC, WEIGHT_FACTS_VEC))
       vrank = {rid: i for i, rid in enumerate(vl)}
+    ids = [rid for _, l, _, _ in lists for rid in l]
+    rows = chunk_rows(c, ids)  # one query, not one per hit
     score = {}
-    for l in lists:
+    fact_mult = {}  # per-chunk VV_FACT_WEIGHTS multiplier (facts only)
+    for kind, l, wl, wf in lists:
         for rank, rid in enumerate(l):
-            score[rid] = score.get(rid, 0) + 1 / (RRF_K + rank)
-    rows = chunk_rows(c, list(score))  # one query, not one per hit
-    for rid in list(score):
-        if rid not in rows: del score[rid]  # orphan vector/FTS row: chunk already deleted
+            row = rows.get(rid)
+            if row is None: continue  # orphan vector/FTS row: chunk already deleted
+            path, _, text = row
+            w = wl
+            if is_fact(path):
+                w *= wf
+                if FACT_TYPE_W:
+                    if rid not in fact_mult:
+                        fact_mult[rid] = FACT_TYPE_W.get(fact_type(path, text), 1.0)
+                    w *= fact_mult[rid]
+            score[rid] = score.get(rid, 0) + w / (RRF_K + rank)
     for rid, (path, _, text) in rows.items():  # curated notes outrank machine-written ones
-        if path.startswith(FACT_PATH):
-            w = WEIGHT_FACTS
-            if FACT_TYPE_W:
-                w *= FACT_TYPE_W.get(fact_type(path, text), 1.0)
-            score[rid] *= w
+        if rid not in score: continue
+        if is_fact(path):
+            pass  # per-list fact weights were applied during fusion above
         elif path.startswith(HS):
             score[rid] *= WEIGHT_HS
         elif path.startswith(SESS):
@@ -534,9 +632,44 @@ def _rank(c, q, pool):
                 if age is not None:
                     score[rid] *= max(FLOOR, 0.5 ** (age / HALF_LIFE))
     srt = sorted((r for r in score if score[r] > 0), key=lambda r: (score[r], -vrank.get(r, 1e9)), reverse=True)
-    # score dict in rank order: equal scores keep this tie-break. lists = how many half-lists voted,
-    # so search() can normalise confidence when a query has only one half (VV_MODE=fts|vec, empty fts).
-    return srt, {r: score[r] for r in srt}, len(lists)
+    # score dict in rank order: equal scores keep this tie-break. third value = sum of list weights
+    # that voted, so search() can normalise confidence when a query has only one half (or list weights
+    # differ from 1.0); equals len(lists) at the default list weights.
+    return srt, {r: score[r] for r in srt}, sum(wl for _, _, wl, _ in lists)
+
+
+def rerank_window(text, query, chars):
+    """Short window of text around the query words for the cross-encoder, or text unchanged when
+    chars<=0 or text already fits. Picks the earliest chars-long slice with the most
+    case-insensitive query words (>2 chars), prefixed with the chunk's first line (title/breadcrumb)
+    when the slice does not start at 0."""
+    if chars <= 0 or len(text) <= chars:
+        return text
+    words = {w for w in re.findall(r"\w+", query.lower()) if len(w) > 2}
+    if not words:
+        return text[:chars]
+    low = text.lower()
+    span = len(text) - chars
+    diff = [0] * (span + 2)  # range-add per word occurrence; prefix sum scores every slice start
+    for w in words:
+        at = low.find(w)
+        while at >= 0:
+            lo = max(0, at + len(w) - chars)
+            hi = min(at, span)
+            if lo <= hi:
+                diff[lo] += 1
+                diff[hi + 1] -= 1
+            at = low.find(w, at + 1)  # overlapping occurrences still count
+    best_pos, best_hits, cur = 0, -1, 0
+    for pos in range(span + 1):
+        cur += diff[pos]
+        if cur > best_hits:  # strictly greater keeps the earliest slice on ties
+            best_pos, best_hits = pos, cur
+    if best_pos == 0:
+        return text[:chars]
+    nl = text.find("\n")
+    head = text[:nl + 1] if nl >= 0 else ""
+    return head + text[best_pos:best_pos + chars]
 
 
 def _rerank(q, hits, c):
@@ -550,7 +683,7 @@ def _rerank(q, hits, c):
                 from fastembed.rerank.cross_encoder import TextCrossEncoder
                 _RERANKER = TextCrossEncoder(model_name=RERANK_MODEL)
     # hits can be (score, path, n, text) or (score, rid, path, n, text)
-    texts = [h[-1] for h in hits]
+    texts = [rerank_window(h[-1], q, RERANK_CHARS) for h in hits]
     scores = list(_RERANKER.rerank(q, texts))
     return [h for _, h in sorted(zip(scores, hits), key=lambda x: -x[0])]
 
@@ -657,7 +790,7 @@ def search(q, k=8, pool=40, alts=(), coll=None, rerank=None, meta=None):
         keep, sigs, per = [], [], {}
         for rid in (ranked[:max(k * 4, 20)] if dedup else ranked):
             p, _, t = rows[rid]
-            capped = bool(PATHCAP) and not p.startswith(FACT_PATH)  # mirror chunks are one record each
+            capped = bool(PATHCAP) and not is_fact(p)  # mirror chunks are one record each
             if capped and per.get(p, 0) >= PATHCAP:
                 continue
             if dedup:  # drop chunks that mostly repeat a higher-ranked one
@@ -675,8 +808,8 @@ def search(q, k=8, pool=40, alts=(), coll=None, rerank=None, meta=None):
         vals = sorted((score[r] for r in ranked), reverse=True)
         top = vals[0] if vals else 0.0
         nxt = vals[1] if len(vals) > 1 else 0.0
-        # best reachable fused score: one vote per list that actually ran, both at rank #1
-        best = max(1, nlists) / RRF_K if len(qs) == 1 else len(qs) / 60.0
+        # best reachable fused score: one weighted vote per list that returned hits, all at rank #1
+        best = ((nlists if nlists > 0 else 1.0) / RRF_K) if len(qs) == 1 else len(qs) / 60.0
         meta.update(top=top, conf=min(1.0, top / best) if best > 0 else 0.0,
                     gap=max(0.0, (top - nxt) / top) if top > 0 else 0.0)
     out = []
@@ -708,11 +841,26 @@ def request(req):
     if not isinstance(alts, list) or not all(isinstance(a, str) for a in alts):
         raise ValueError("alts must be a list of strings")
     meta = {}
+    t0 = time.monotonic()
     hits = search(q, k, alts=alts, coll=coll, rerank=req.get("rerank"), meta=meta)
     if not hits:
-        return "No results.\n"
-    head = f"# confidence {meta['conf']:.2f}  gap {meta['gap']:.2f}\n" if CONF else ""
-    return head + "".join(f"### {p} #{n}  ({s:.4f})\n{t[:chars].strip()}\n\n" for s, p, n, t in hits)
+        reply = "No results.\n"
+    else:
+        head = f"# confidence {meta['conf']:.2f}  gap {meta['gap']:.2f}\n" if CONF else ""
+        reply = head + "".join(f"### {p} #{n}  ({s:.4f})\n{t[:chars].strip()}\n\n" for s, p, n, t in hits)
+    _append_query_log({
+        "ts": _iso_utc(),
+        "op": "search",
+        "coll": coll,
+        "q": q,
+        "k": k,
+        "rerank": bool(RERANK_MODEL and req.get("rerank") is not False),
+        "conf": float(meta.get("conf", 0.0)),
+        "gap": float(meta.get("gap", 0.0)),
+        "ms": round((time.monotonic() - t0) * 1000.0, 3),
+        "paths": [f"{p}#{n}" for _, p, n, _ in hits],
+    })
+    return reply
 
 
 HARNESSES = ("hermes", "opencode", "codex", "claude", "pi")
@@ -738,6 +886,9 @@ def mcp_env():
         env["NEUROVAULT_COLLECTIONS"] = os.environ["VV_COLLECTIONS"]
     if RERANK_MODEL:
         env["NEUROVAULT_RERANKER"] = RERANK_MODEL
+    qlog = os.environ.get("VV_QUERY_LOG") or QUERY_LOG
+    if qlog:
+        env["NEUROVAULT_QUERY_LOG"] = _abs(qlog)
     return env
 
 
